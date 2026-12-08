@@ -1,0 +1,3 @@
+{"sample_id": "demo_001", "category": "math", "question": "Compute 37 * 43 using Python in the shell and return only the integer.", "answer": "1591"}
+{"sample_id": "demo_002", "category": "text", "question": "Write 'hello sac' to note.txt in your workspace, read it back, and return its exact content.", "answer": "hello sac"}
+{"sample_id": "demo_003", "category": "math", "question": "What is the sum of squares from 1 to 10? Verify with Python and answer with the number.", "answer": "385"}

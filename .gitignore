@@ -1,0 +1,32 @@
+# Top-level downloaded benchmark datasets & raw archives
+/data/
+
+# Evaluation outputs, traces, and local runs
+runs/
+outputs/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Secrets & runtime configs
+.env
+*.env
+!*.env.example
+runtime.env
+.git-credentials
+
+# Python / build / IDE artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store

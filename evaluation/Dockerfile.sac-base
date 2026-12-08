@@ -1,0 +1,31 @@
+# Build from `/ssd/yzh/sac` so the build context can copy `sac-harness`:
+#   docker build -f evaluation/Dockerfile.sac-base -t sac-base:latest .
+
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    SAC_WORKSPACE=/workspace
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        git \
+        jq \
+        ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install sac-harness (with optional PDF + Pillow media support).
+COPY sac-harness/sac-harness /opt/sac-harness
+RUN python3 -m pip install --no-cache-dir "/opt/sac-harness[media]"
+
+# Run shell commands as an unprivileged user inside the sandbox container.
+RUN useradd -m -u 1000 -s /bin/bash sac \
+    && mkdir -p /workspace \
+    && chown -R sac:sac /workspace
+
+USER sac
+WORKDIR /workspace
