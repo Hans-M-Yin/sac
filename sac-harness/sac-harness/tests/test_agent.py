@@ -128,3 +128,27 @@ class AgentTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             Agent(ScriptedModel([]), self.env).run([], trace_dir=self.path / "traces")
+
+    def test_force_final_answer_on_step_limit(self):
+        model = ScriptedModel([action(), action(), {"role": "assistant", "content": "Best effort answer"}])
+        result = self.run_agent(model, max_steps=2, force_final_answer_on_limit=True)
+        self.assertEqual(result["termination_reason"], "step_limit")
+        self.assertEqual(result["answer"], "Best effort answer")
+        self.assertEqual(result["model_calls"], 3)
+
+    def test_oversized_initial_image_auto_resizes(self):
+        try:
+            import base64
+            import io
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        big_path = self.path / "big.jpg"
+        Image.new("RGB", (3200, 2400), (40, 120, 200)).save(big_path, format="JPEG", quality=95)
+        model = ScriptedModel([{"role": "assistant", "content": "Resized ok"}])
+        result = Agent(model, self.env).run("Check big image", trace_dir=self.path / "traces", images=[big_path], max_image_dim=800)
+        self.assertEqual(result["termination_reason"], "completed")
+        data_url = model.requests[0][1]["content"][1]["image_url"]["url"]
+        raw = base64.b64decode(data_url.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw)) as decoded:
+            self.assertLessEqual(max(decoded.size), 800)

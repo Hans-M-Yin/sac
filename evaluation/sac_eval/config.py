@@ -135,12 +135,14 @@ class EvalConfig:
     sample_ids: list[str] = field(default_factory=list)
     category: str | None = None
     source: str | None = None
-    max_steps: int = 20
-    max_actions: int = 40
+    max_steps: int = 100
+    max_actions: int = 150
     shell_timeout_s: float = 60.0
-    wall_timeout_s: float = 300.0
+    wall_timeout_s: float = 1800.0
     max_observation_chars: int = 16000
     attach_input_images: bool = True
+    max_input_image_dim: int | None = 1600
+    force_final_answer_on_limit: bool = True
     system_prompt: str | None = None
     sac_harness_path: str | None = None
     model: ModelConfig = field(default_factory=ModelConfig)

@@ -507,6 +507,7 @@ class EvalRunner:
             shell_timeout_s=self.config.shell_timeout_s,
             wall_timeout_s=self.config.wall_timeout_s,
             max_observation_chars=self.config.max_observation_chars,
+            force_final_answer_on_limit=self.config.force_final_answer_on_limit,
         )
         system_prompt = self.config.system_prompt or SYSTEM_PROMPT
 
@@ -539,7 +540,12 @@ class EvalRunner:
             with env:
                 agent = Agent(model, env, config=agent_cfg, system_prompt=system_prompt)
                 if attach_images:
-                    agent_result = agent.run(task_prompt, trace_dir=traces_dir, images=attach_images)
+                    agent_result = agent.run(
+                        task_prompt,
+                        trace_dir=traces_dir,
+                        images=attach_images,
+                        max_image_dim=self.config.max_input_image_dim,
+                    )
                 else:
                     agent_result = agent.run(task_prompt, trace_dir=traces_dir)
         except Exception as exc:

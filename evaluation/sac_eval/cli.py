@@ -119,6 +119,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         wall_timeout_s=args.wall_timeout,
         max_observation_chars=args.max_observation_chars,
         attach_input_images=not args.no_attach_input_images,
+        max_input_image_dim=(args.max_input_image_dim if args.max_input_image_dim and args.max_input_image_dim > 0 else None),
+        force_final_answer_on_limit=not args.no_force_final_answer,
         system_prompt=system_prompt,
         sac_harness_path=args.sac_harness_path,
         model=ModelConfig(
@@ -227,20 +229,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--source", default=None, help="Filter to a specific benchmark source")
 
     # agent limits
-    p_run.add_argument("--max-steps", type=int, default=20)
-    p_run.add_argument("--max-actions", type=int, default=40)
+    p_run.add_argument("--max-steps", type=int, default=100)
+    p_run.add_argument("--max-actions", type=int, default=150)
     p_run.add_argument("--shell-timeout", type=float, default=60.0)
-    p_run.add_argument("--wall-timeout", type=float, default=300.0)
+    p_run.add_argument("--wall-timeout", type=float, default=1800.0)
     p_run.add_argument("--max-observation-chars", type=int, default=16000)
     p_run.add_argument("--no-attach-input-images", action="store_true", help="Only save input images to workspace/inputs/ without attaching them to turn-0 user message")
+    p_run.add_argument("--max-input-image-dim", type=int, default=1600, help="Resize turn-0 input images so longest side <= N px (0 disables)")
+    p_run.add_argument("--no-force-final-answer", action="store_true", help="Disable forced final-answer turn when hitting step/action limit")
     p_run.add_argument("--system-prompt-file", default=None)
     p_run.add_argument("--sac-harness-path", default=None, help="Path to sac-harness/sac-harness package root")
 
-    # model (opt-in sampling params: omitted unless explicitly passed)
+    # model (opt-in sampling params: omitted unless explicitly passed; max_tokens defaults to 16000)
     p_run.add_argument("--model-base-url", default=os.environ.get("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"))
     p_run.add_argument("--model-name", default=os.environ.get("MODEL_NAME", "sac-model"))
     p_run.add_argument("--model-api-key", default="")
-    p_run.add_argument("--max-tokens", type=int, default=None)
+    p_run.add_argument("--max-tokens", type=int, default=16000)
     p_run.add_argument("--temperature", type=float, default=None)
     p_run.add_argument("--top-p", type=float, default=None)
     p_run.add_argument("--top-k", type=int, default=None)
