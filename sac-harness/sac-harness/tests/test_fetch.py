@@ -162,6 +162,34 @@ class FetchTests(unittest.TestCase):
         self.assertFalse(transport.calls[0][2]['redirects'])
         self.assertEqual(transport.calls[0][2]['headers']['Authorization'], 'Bearer reader-secret')
 
+    def test_serper_scrape_relay_fallback_without_and_with_key(self):
+        serper_resp = Response(
+            json.dumps({
+                'markdown': '# Wikipedia Article\nFull clean text from Serper Relay',
+                'metadata': {'title': 'Wiki Title', 'url': 'https://en.wikipedia.org/wiki/Test'},
+                'credits': 6,
+            }).encode(),
+            'http://127.0.0.1:18004/scrape',
+            'application/json',
+        )
+        # Keyless local Relay (uses backend key pool; no X-API-KEY header sent).
+        t1 = SequenceTransport(ToolError('timeout', 'reader timed out'), serper_resp)
+        sdk1 = self.sdk(t1, max_retries=0, serper_scrape_url='http://127.0.0.1:18004/scrape')
+        res1 = sdk1.fetch('https://en.wikipedia.org/wiki/Test')
+        self.assertEqual(res1['status'], 'ok')
+        self.assertEqual(res1['resolved_via'], 'serper_scrape_fallback')
+        self.assertIn('Full clean text from Serper Relay', res1['content'])
+        self.assertEqual(res1['title'], 'Wiki Title')
+        self.assertNotIn('X-API-KEY', t1.calls[1][2]['headers'])
+        self.assertEqual(json.loads(t1.calls[1][2]['body'].decode()), {'url': 'https://en.wikipedia.org/wiki/Test', 'includeMarkdown': True})
+
+        # Explicit API key mode.
+        t2 = SequenceTransport(reader(''), serper_resp)
+        sdk2 = self.sdk(t2, serper_scrape_url='https://scrape.serper.dev', serper_scrape_api_key='relay-key')
+        res2 = sdk2.fetch('https://en.wikipedia.org/wiki/Test')
+        self.assertEqual(res2['status'], 'ok')
+        self.assertEqual(t2.calls[1][2]['headers']['X-API-KEY'], 'relay-key')
+
 
 if __name__ == '__main__':
     unittest.main()

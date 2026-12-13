@@ -152,3 +152,53 @@ class AgentTests(unittest.TestCase):
         raw = base64.b64decode(data_url.split(",", 1)[1])
         with Image.open(io.BytesIO(raw)) as decoded:
             self.assertLessEqual(max(decoded.size), 800)
+        # Trace must redact bulky inline base64 data URLs instead of bloating disk.
+        trace_text = Path(result["trace_path"]).read_text(encoding="utf-8")
+        self.assertIn("<redacted:data:image/", trace_text)
+        self.assertNotIn(data_url, trace_text)
+
+    def test_trace_uses_delta_messages_across_turns(self):
+        model = ScriptedModel([action(), action(), {"role": "assistant", "content": "Done"}])
+        result = self.run_agent(model)
+        events = [json.loads(line) for line in Path(result["trace_path"]).read_text(encoding="utf-8").splitlines()]
+        reqs = [e for e in events if e["event"] == "model_request"]
+        self.assertEqual(len(reqs), 3)
+        self.assertNotIn("delta", reqs[0])
+        self.assertEqual(len(reqs[0]["messages"]), 2)
+        self.assertIn("tools", reqs[0])
+        self.assertTrue(reqs[1]["delta"])
+        self.assertEqual(reqs[1]["message_count"], 4)
+        self.assertEqual(len(reqs[1]["messages"]), 2)
+        self.assertTrue(reqs[2]["delta"])
+        self.assertEqual(reqs[2]["message_count"], 6)
+        self.assertEqual(len(reqs[2]["messages"]), 2)
+
+    def test_empty_answer_nudge_and_max_tokens_recovery(self):
+        # Empty answer once -> nudged -> recovers on next turn.
+        model_empty = ScriptedModel([
+            {"role": "assistant", "content": None},
+            {"role": "assistant", "content": "Recovered answer"},
+        ])
+        res_empty = self.run_agent(model_empty, max_steps=4)
+        self.assertEqual(res_empty["termination_reason"], "completed")
+        self.assertEqual(res_empty["answer"], "Recovered answer")
+        self.assertEqual(res_empty["model_calls"], 2)
+
+        # Model error hitting max_tokens -> error string recorded + forced final answer recovers.
+        class MaxTokensThenAnswer:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, messages, *, tools, timeout_s):
+                self.calls += 1
+                if self.calls == 1:
+                    return action()
+                if self.calls == 2:
+                    raise ValueError("Model output reached max_tokens; refusing partial answer/action")
+                return {"role": "assistant", "content": "Concise final answer"}
+
+        res_mt = self.run_agent(MaxTokensThenAnswer(), max_steps=5, force_final_answer_on_limit=True)
+        self.assertEqual(res_mt["termination_reason"], "model_error")
+        self.assertIn("max_tokens", res_mt["error"])
+        self.assertEqual(res_mt["answer"], "Concise final answer")
+        self.assertIn("max_tokens", Path(res_mt["trace_path"]).read_text(encoding="utf-8"))

@@ -100,6 +100,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     elif args.disable_thinking:
         enable_thinking = False
 
+    raw_model_urls = args.model_base_url or [os.environ.get("MODEL_BASE_URL", "http://127.0.0.1:8000/v1")]
+    parsed_model_urls = [u.strip() for item in raw_model_urls for u in item.split(",") if u.strip()]
+    if not parsed_model_urls:
+        raise ValueError("At least one --model-base-url must be provided")
+
     config = EvalConfig(
         dataset_path=args.dataset,
         output_dir=args.output_dir,
@@ -124,7 +129,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         system_prompt=system_prompt,
         sac_harness_path=args.sac_harness_path,
         model=ModelConfig(
-            base_url=args.model_base_url,
+            base_url=parsed_model_urls[0],
+            base_urls=parsed_model_urls if len(parsed_model_urls) > 1 else [],
             model=args.model_name,
             api_key=args.model_api_key or os.environ.get("MODEL_API_KEY", ""),
             max_tokens=args.max_tokens,
@@ -176,6 +182,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_judge(args: argparse.Namespace) -> int:
     judge_prompt = Path(args.judge_prompt_file).read_text(encoding="utf-8") if args.judge_prompt_file else None
+    enable_thinking: bool | None = None
+    if args.enable_thinking:
+        enable_thinking = True
+    elif args.disable_thinking:
+        enable_thinking = False
     cfg = JudgeConfig(
         mode=args.mode,
         prompt_style=args.prompt_style,
@@ -184,6 +195,8 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         api_key=args.api_key or os.environ.get("JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
         timeout_s=args.timeout,
         concurrency=args.concurrency,
+        max_tokens=args.max_tokens,
+        enable_thinking=enable_thinking,
         extract_answer=not args.no_extract_answer,
         answer_file=args.answer_file,
         prompt_template=judge_prompt,
@@ -241,7 +254,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--sac-harness-path", default=None, help="Path to sac-harness/sac-harness package root")
 
     # model (opt-in sampling params: omitted unless explicitly passed; max_tokens defaults to 16000)
-    p_run.add_argument("--model-base-url", default=os.environ.get("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"))
+    p_run.add_argument(
+        "--model-base-url",
+        action="append",
+        default=None,
+        help="OpenAI-compatible base URL (repeatable or comma-separated for multi-replica load balancing)",
+    )
     p_run.add_argument("--model-name", default=os.environ.get("MODEL_NAME", "sac-model"))
     p_run.add_argument("--model-api-key", default="")
     p_run.add_argument("--max-tokens", type=int, default=16000)
@@ -295,6 +313,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_judge.add_argument("--api-key", default="")
     p_judge.add_argument("--timeout", type=float, default=60.0)
     p_judge.add_argument("--concurrency", type=int, default=8)
+    p_judge.add_argument("--max-tokens", type=int, default=1024)
+    judge_thinking = p_judge.add_mutually_exclusive_group()
+    judge_thinking.add_argument("--enable-thinking", action="store_true")
+    judge_thinking.add_argument("--disable-thinking", action="store_true")
     p_judge.add_argument("--judge-prompt-file", default=None)
     p_judge.add_argument("--answer-file", default=None)
     p_judge.add_argument("--no-extract-answer", action="store_true")

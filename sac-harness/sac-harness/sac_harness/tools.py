@@ -204,7 +204,10 @@ class SearchTools:
                  reader_url: str | None = "http://127.0.0.1:18004",
                  reader_timeout_s: float | None = None,
                  reader_api_key: str = "", firecrawl_url: str | None = None,
-                 firecrawl_api_key: str = "", max_resource_bytes: int = 20_000_000,
+                 firecrawl_api_key: str = "",
+                 serper_scrape_url: str | None = None,
+                 serper_scrape_api_key: str = "",
+                 max_resource_bytes: int = 20_000_000,
                  max_search: int = 20, max_fetch: int = 30, timeout_s: float = 20,
                  max_retries: int = 2,
                  sanitize_search_query: bool = False, search_fetch_multiplier: int = 2,
@@ -249,6 +252,8 @@ class SearchTools:
         self.reader_api_key = reader_api_key
         self.firecrawl_url = firecrawl_url.rstrip("/") if firecrawl_url else None
         self.firecrawl_api_key = firecrawl_api_key
+        self.serper_scrape_url = serper_scrape_url.rstrip("/") if serper_scrape_url else None
+        self.serper_scrape_api_key = serper_scrape_api_key
         if type(max_resource_bytes) is not int or max_resource_bytes < 1:
             raise ValueError("max_resource_bytes must be a positive integer")
         self.max_resource_bytes = max_resource_bytes
@@ -275,6 +280,8 @@ class SearchTools:
                    reader_api_key=os.environ.get("JINA_API_KEY", ""),
                    firecrawl_url=os.environ.get("FIRECRAWL_SCRAPE_URL") or ("https://api.firecrawl.dev/v1/scrape" if os.environ.get("FIRECRAWL_API_KEY") else None),
                    firecrawl_api_key=os.environ.get("FIRECRAWL_API_KEY", ""),
+                   serper_scrape_url=os.environ.get("SERPER_SCRAPE_URL") or None,
+                   serper_scrape_api_key=os.environ.get("SERPER_SCRAPE_API_KEY", ""),
                    max_search=int(os.environ.get("SAC_MAX_SEARCH", "20")),
                    max_fetch=int(os.environ.get("SAC_MAX_FETCH", "30")),
                    max_search_image=int(os.environ.get("SAC_MAX_SEARCH_IMAGE", "20")),

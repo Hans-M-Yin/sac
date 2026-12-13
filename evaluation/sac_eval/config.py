@@ -17,6 +17,7 @@ class ModelConfig:
     """
 
     base_url: str = "http://127.0.0.1:8000/v1"
+    base_urls: list[str] = field(default_factory=list)
     model: str = "sac-model"
     api_key: str = ""
     max_tokens: int | None = None
@@ -28,6 +29,32 @@ class ModelConfig:
     enable_thinking: bool | None = None
     api_max_retries: int = 2
     extra_body: dict[str, Any] = field(default_factory=dict)
+
+    def resolved_base_urls(self) -> list[str]:
+        """Return ordered list of configured OpenAI-compatible base URLs."""
+        raw = self.base_urls if self.base_urls else [self.base_url]
+        urls = [u.strip() for item in raw for u in str(item).split(",") if u.strip()]
+        if not urls:
+            raise ValueError("At least one model base_url must be configured")
+        return urls
+
+    def for_base_url(self, base_url: str) -> "ModelConfig":
+        """Return a copy pinned to a single replica endpoint."""
+        return ModelConfig(
+            base_url=base_url,
+            base_urls=[],
+            model=self.model,
+            api_key=self.api_key,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            top_k=self.top_k,
+            repetition_penalty=self.repetition_penalty,
+            presence_penalty=self.presence_penalty,
+            enable_thinking=self.enable_thinking,
+            api_max_retries=self.api_max_retries,
+            extra_body=dict(self.extra_body),
+        )
 
 
 @dataclass
@@ -64,6 +91,8 @@ class SandboxConfig:
             "JINA_API_KEY",
             "FIRECRAWL_SCRAPE_URL",
             "FIRECRAWL_API_KEY",
+            "SERPER_SCRAPE_URL",
+            "SERPER_SCRAPE_API_KEY",
             "SAC_TOOLS_CONFIG",
             "SAC_TOOL_TIMEOUT_S",
             "SAC_TOOL_MAX_RETRIES",
@@ -104,6 +133,7 @@ class JudgeConfig:
     timeout_s: float = 60.0
     concurrency: int = 8
     max_tokens: int = 1024
+    enable_thinking: bool | None = None
     extract_answer: bool = True
     answer_file: str | None = None
     prompt_template: str | None = None
@@ -158,6 +188,7 @@ class EvalConfig:
             raise ValueError("limit must be >= 0")
         if self.model.api_max_retries < 0:
             raise ValueError("model.api_max_retries must be >= 0")
+        self.model.resolved_base_urls()
         self.sandbox.validate()
         self.judge.validate()
 

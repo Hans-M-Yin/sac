@@ -222,16 +222,21 @@ def _build_task_prompt(sample: EvalSample, staged_images: list[str], *, attached
         lines = [
             sample.question.rstrip(),
             "",
-            "Input images are attached to this prompt and also saved in your workspace:",
+            "Input images are attached to this prompt and also saved in your current working directory:",
         ]
         for ref in staged_images:
             lines.append(f"- {ref}")
-        lines.append("You may inspect, crop, or enhance local image files with Python/Pillow and call view_image(path) if needed.")
+        lines.append(
+            "You may inspect, crop, or enhance these local image files with Python/Pillow inside `shell` "
+            "and use `from sac_harness.tools import view_image; view_image(path)` if needed (do NOT call `view_image` as a top-level tool)."
+        )
         return "\n".join(lines)
-    lines = [sample.question.rstrip(), "", "Attached input images (accessible inside your workspace):"]
+    lines = [sample.question.rstrip(), "", "Attached input images (accessible in your current working directory):"]
     for ref in staged_images:
         lines.append(f"- {ref}")
-    lines.append("Use view_image(path) or Python/Pillow to inspect local image files if needed.")
+    lines.append(
+        "Use Python/Pillow and `from sac_harness.tools import view_image; view_image(path)` inside `shell` to inspect local image files if needed."
+    )
     return "\n".join(lines)
 
 
@@ -459,6 +464,27 @@ class EvalRunner:
         self.run_dir = Path(config.output_dir).resolve()
         self.run_id = config.run_id or self.run_dir.name
         self._lock = threading.Lock()
+        self._endpoints = config.model.resolved_base_urls()
+        self._endpoint_inflight = [0] * len(self._endpoints)
+        self._endpoint_rr = 0
+
+    def _acquire_endpoint(self) -> tuple[int, str]:
+        with self._lock:
+            min_load = min(self._endpoint_inflight)
+            n = len(self._endpoints)
+            chosen = self._endpoint_rr % n
+            for offset in range(n):
+                idx = (self._endpoint_rr + offset) % n
+                if self._endpoint_inflight[idx] == min_load:
+                    chosen = idx
+                    break
+            self._endpoint_inflight[chosen] += 1
+            self._endpoint_rr = (chosen + 1) % n
+            return chosen, self._endpoints[chosen]
+
+    def _release_endpoint(self, idx: int) -> None:
+        with self._lock:
+            self._endpoint_inflight[idx] = max(0, self._endpoint_inflight[idx] - 1)
 
     def _should_skip(self, sample: EvalSample, result_path: Path) -> bool:
         if not self.config.resume or not result_path.is_file():
@@ -499,7 +525,12 @@ class EvalRunner:
         staged_images, host_image_refs = _stage_sample_images(sample, workspace)
         attach_images = host_image_refs if (self.config.attach_input_images and host_image_refs) else None
         task_prompt = _build_task_prompt(sample, staged_images, attached_directly=bool(attach_images))
-        model = self.model_factory(sample) if self.model_factory else OpenAIChatModel(self.config.model)
+        endpoint_idx, assigned_base_url = self._acquire_endpoint()
+        model = (
+            self.model_factory(sample)
+            if self.model_factory
+            else OpenAIChatModel(self.config.model.for_base_url(assigned_base_url))
+        )
 
         agent_cfg = AgentConfig(
             max_steps=self.config.max_steps,
@@ -550,6 +581,8 @@ class EvalRunner:
                     agent_result = agent.run(task_prompt, trace_dir=traces_dir)
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
+        finally:
+            self._release_endpoint(endpoint_idx)
 
         elapsed = round(time.monotonic() - started, 3)
         tool_stats = extract_tool_stats(workspace)
@@ -566,11 +599,12 @@ class EvalRunner:
             "actions": agent_result.get("actions", 0),
             "elapsed_s": elapsed,
             "backend": self.config.sandbox.backend,
+            "model_base_url": assigned_base_url,
             "agent_run_id": agent_result.get("run_id", ""),
             "trace_path": agent_result.get("trace_path", ""),
             "workspace": str(workspace),
             "tool_stats": tool_stats,
-            "error": error_msg,
+            "error": error_msg or agent_result.get("error", ""),
             "metadata": sample.metadata,
         }
         _atomic_write_json(result_path, record)

@@ -222,6 +222,136 @@ class RunnerIntegrationTests(unittest.TestCase):
             self.assertIn("b2", combined["benchmarks"])
             self.assertTrue((out_dir / "eval_set_summary.json").is_file())
 
+    def test_multi_replica_load_balancing_and_sticky_turns(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from sac_eval.cli import build_parser
+
+        # Verify ModelConfig comma-separated and list parsing.
+        mc_csv = ModelConfig(base_url="http://127.0.0.1:8000/v1, http://127.0.0.1:8001/v1")
+        self.assertEqual(mc_csv.resolved_base_urls(), ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"])
+        mc_list = ModelConfig(base_urls=["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"])
+        self.assertEqual(mc_list.resolved_base_urls(), ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"])
+
+        # Verify CLI accepts both comma-separated and repeated --model-base-url flags.
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "run",
+                "--dataset",
+                "d.jsonl",
+                "--output-dir",
+                "o",
+                "--model-base-url",
+                "http://127.0.0.1:8000/v1",
+                "--model-base-url",
+                "http://127.0.0.1:8001/v1",
+            ]
+        )
+        self.assertEqual(args.model_base_url, ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"])
+
+        # Spin up two real local mock OpenAI endpoints to test sticky per-sample multi-turn routing.
+        hits: dict[str, list[str]] = {"r0": [], "r1": []}
+        hits_lock = threading.Lock()
+
+        def _make_handler(tag: str):
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *a):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    msgs = body["messages"]
+                    user_text = msgs[1]["content"] if isinstance(msgs[1]["content"], str) else ""
+                    with hits_lock:
+                        hits[tag].append(user_text)
+                    has_tool = any(m.get("role") == "tool" for m in msgs)
+                    if not has_tool:
+                        reply = {
+                            "choices": [
+                                {
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": f"call_{tag}_{len(msgs)}",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "shell",
+                                                    "arguments": json.dumps({"command": f"echo {tag}"}),
+                                                },
+                                            }
+                                        ],
+                                    },
+                                }
+                            ]
+                        }
+                    else:
+                        reply = {
+                            "choices": [
+                                {
+                                    "finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": f"<answer>ok_{tag}</answer>"},
+                                }
+                            ]
+                        }
+                    raw = json.dumps(reply).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            return Handler
+
+        s0 = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler("r0"))
+        s1 = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler("r1"))
+        t0 = threading.Thread(target=s0.serve_forever, daemon=True)
+        t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+        t0.start()
+        t1.start()
+        try:
+            url0 = f"http://127.0.0.1:{s0.server_address[1]}/v1"
+            url1 = f"http://127.0.0.1:{s1.server_address[1]}/v1"
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ds = root / "multi.jsonl"
+                ds.write_text(
+                    "\n".join(
+                        json.dumps({"sample_id": f"m{i}", "question": f"Q{i}", "answer": "ok"})
+                        for i in range(4)
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                out_dir = root / "out"
+                cfg = EvalConfig(
+                    dataset_path=str(ds),
+                    output_dir=str(out_dir),
+                    concurrency=4,
+                    model=ModelConfig(base_url=f"{url0},{url1}", model="mock-model"),
+                    sandbox=SandboxConfig(backend=_best_local_backend()),
+                )
+                summary = EvalRunner(cfg, progress_callback=lambda _: None).run()
+                self.assertEqual(summary["completed_samples"], 4)
+                # Both replicas must have been used, and each sample's 2 turns must stay on the SAME replica.
+                self.assertGreater(len(hits["r0"]), 0)
+                self.assertGreater(len(hits["r1"]), 0)
+                self.assertEqual(set(hits["r0"]).intersection(set(hits["r1"])), set())
+                urls_seen = set()
+                for i in range(4):
+                    rec = json.loads((out_dir / "samples" / f"m{i}" / "result.json").read_text(encoding="utf-8"))
+                    urls_seen.add(rec["model_base_url"])
+                self.assertEqual(urls_seen, {url0, url1})
+        finally:
+            s0.shutdown()
+            s1.shutdown()
+            s0.server_close()
+            s1.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,12 +202,14 @@ def _call_openai_judge(
         response=predicted_answer[:4000],
         predicted_answer=predicted_answer[:4000],
     )
-    payload = {
+    payload: dict[str, Any] = {
         "model": config.model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "max_tokens": config.max_tokens,
     }
+    if config.enable_thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": config.enable_thinking}
     headers = {"Content-Type": "application/json"}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
