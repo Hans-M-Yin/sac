@@ -4,6 +4,8 @@
 
 另有[全信息模拟链路](simulation/README.md)，可把完整出题轨迹、答案和证据交给教师编写模拟示范。两种模式各有独立入口和输出。
 
+完成采集后使用[训练入口](training/README.md)检查多轮监督标签并用 ms-swift 训练 Qwen3.5。
+
 ## 运行
 
 从仓库根目录运行，需要 Linux、Python 3.11+、可创建用户命名空间的 bubblewrap。通过进程环境注入同一提供方的一对变量 `SAC_TEACHER_BASE_URL` 和 `SAC_TEACHER_API_KEY`。地址应包含 API 版本路径。也可用 `HUAXIA_` 或 `MOONSHOT_` 前缀。程序不读取密钥文件。
