@@ -134,6 +134,37 @@ class ViewImageTests(unittest.TestCase):
         self.assertEqual(json.loads(message['content']), observation)
         self.assertEqual(blocks, [])
 
+    def test_crop_image_crops_attaches_and_validates_coordinates(self):
+        from PIL import Image
+        from sac_harness.tools import crop_image
+
+        src = self.path / 'inputs' / 'input_00.png'
+        src.parent.mkdir(parents=True, exist_ok=True)
+        Image.new('RGB', (100, 80), color=(10, 20, 30)).save(src)
+
+        with ImageObservationChannel(self.path) as channel:
+            with patch.dict(os.environ, {'SAC_WORKSPACE': str(self.path), **channel.env}):
+                res = crop_image('inputs/input_00.png', 0.2, 0.25, 0.7, 0.75)
+                self.assertEqual(res['status'], 'ok')
+                self.assertTrue(res['queued'])
+                self.assertEqual((res['width'], res['height']), (50, 40))
+                self.assertTrue((self.path / res['saved_path']).is_file())
+                collected = channel.collect()
+                self.assertEqual(len(collected['images']), 1)
+                self.assertEqual((collected['images'][0]['width'], collected['images'][0]['height']), (50, 40))
+
+                # Invalid coordinate bounds rejected cleanly
+                for bad in ((-0.1, 0, 0.5, 0.5), (0.5, 0, 0.5, 0.5), (0.2, 0.8, 0.5, 0.4), (0, 0, 1.2, 1.0)):
+                    with self.assertRaises(ValueError):
+                        crop_image('inputs/input_00.png', *bad)
+
+        # view=False saves crop without requiring observation channel
+        with patch.dict(os.environ, {'SAC_WORKSPACE': str(self.path)}, clear=False):
+            res_nv = crop_image('inputs/input_00.png', 0.0, 0.0, 0.5, 0.5, save_path='crops/custom.png', view=False)
+            self.assertFalse(res_nv['queued'])
+            self.assertEqual((res_nv['width'], res_nv['height']), (50, 40))
+            self.assertTrue((self.path / 'crops/custom.png').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

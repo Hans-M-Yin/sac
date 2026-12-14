@@ -88,6 +88,70 @@ class URLReader:
             code = getattr(exc, "code", "invalid_response")
             raise ToolError(code, f"Primary read failed ({trigger}); Firecrawl fallback failed ({exc})") from exc
 
+    def serper_scrape(self, url, trigger):
+        from .tools import ToolError, validate_url
+        if not self.sdk.serper_scrape_url:
+            raise trigger
+        headers = {"Content-Type": "application/json"}
+        if self.sdk.serper_scrape_api_key:
+            headers["X-API-KEY"] = self.sdk.serper_scrape_api_key
+        try:
+            response = self.request(
+                "POST",
+                self.sdk.serper_scrape_url,
+                headers=headers,
+                redirects=False,
+                body=json.dumps({"url": url, "includeMarkdown": True}).encode(),
+            )
+            payload = json.loads(response.body)
+            if not isinstance(payload, dict):
+                raise ToolError("invalid_response", "Serper scrape response must be a JSON object")
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            content = (
+                payload.get("markdown")
+                or payload.get("text")
+                or data.get("markdown")
+                or data.get("content")
+                or data.get("text")
+            )
+            if not isinstance(content, str):
+                raise ToolError("invalid_response", "Serper scrape response must contain markdown or text")
+            reason = unusable_reason(content)
+            if reason:
+                raise ToolError("unusable_content", reason)
+            metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+            if not metadata and isinstance(data.get("metadata"), dict):
+                metadata = data["metadata"]
+            final_url = metadata.get("url") or metadata.get("sourceURL") or payload.get("url") or data.get("url") or url
+            validate_url(final_url)
+            title = str(metadata.get("title") or payload.get("title") or data.get("title") or "")
+            return dict(
+                kind="text",
+                final_url=final_url,
+                title=title,
+                content=content,
+                content_type="text/markdown",
+                local_path=None,
+                resolved_via="serper_scrape_fallback",
+                fallback_reason=str(trigger),
+            )
+        except (ToolError, ValueError, TypeError, OSError) as exc:
+            code = getattr(exc, "code", "invalid_response")
+            raise ToolError(code, f"Primary read failed ({trigger}); Serper scrape fallback failed ({exc})") from exc
+
+    def _fallback(self, url, trigger):
+        from .tools import ToolError
+        if self.sdk.firecrawl_url:
+            try:
+                return self.firecrawl(url, trigger)
+            except ToolError as exc:
+                if self.sdk.serper_scrape_url:
+                    return self.serper_scrape(url, exc)
+                raise
+        if self.sdk.serper_scrape_url:
+            return self.serper_scrape(url, trigger)
+        raise trigger
+
     def text(self, url):
         from .tools import ToolError, _HTMLText
         try:
@@ -113,7 +177,7 @@ class URLReader:
         except (ToolError, ValueError, TypeError, OSError) as exc:
             if (isinstance(exc, TimeoutError) or getattr(exc, "code", None) == "timeout") and not self.allow_timeout_fallback:
                 raise
-            return self.firecrawl(url, exc)
+            return self._fallback(url, exc)
 
     def binary(self, url, response=None):
         from .tools import ToolError
@@ -164,10 +228,11 @@ class URLReader:
             except (ToolError, OSError, ValueError) as exc:
                 if self.sdk.reader_url:
                     result = self.text(url)
-                    result.update(resolved_via="reader_fallback" if result["resolved_via"] != "firecrawl_fallback" else result["resolved_via"],
-                                  fallback_reason=str(exc))
+                    if result["resolved_via"] not in {"firecrawl_fallback", "serper_scrape_fallback"}:
+                        result["resolved_via"] = "reader_fallback"
+                    result["fallback_reason"] = str(exc)
                     return result
-                return self.firecrawl(url, exc)
+                return self._fallback(url, exc)
         if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".avif"}:
             return self.binary(url)
         return self.text(url)

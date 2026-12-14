@@ -215,23 +215,48 @@ def _stage_sample_images(sample: EvalSample, workspace: Path) -> tuple[list[str]
     return workspace_refs, host_refs
 
 
-def _build_task_prompt(sample: EvalSample, staged_images: list[str], *, attached_directly: bool = False) -> str:
+def _build_task_prompt(
+    sample: EvalSample,
+    staged_images: list[str],
+    *,
+    attached_directly: bool = False,
+    agent_mode: str = "sac",
+) -> str:
     if not staged_images:
         return sample.question
+    if agent_mode == "react":
+        header = (
+            "Input images are attached to this prompt and also saved in your workspace:"
+            if attached_directly
+            else "Attached input images (accessible in your workspace):"
+        )
+        lines = [sample.question.rstrip(), "", header]
+        for ref in staged_images:
+            lines.append(f"- {ref}")
+        lines.append(
+            "You may inspect or zoom into these local image files with `crop_image(path, left, top, right, bottom)` "
+            "or `view_image(path)` if needed."
+        )
+        return "\n".join(lines)
     if attached_directly:
         lines = [
             sample.question.rstrip(),
             "",
-            "Input images are attached to this prompt and also saved in your workspace:",
+            "Input images are attached to this prompt and also saved in your current working directory:",
         ]
         for ref in staged_images:
             lines.append(f"- {ref}")
-        lines.append("You may inspect, crop, or enhance local image files with Python/Pillow and call view_image(path) if needed.")
+        lines.append(
+            "You may inspect, crop, or enhance these local image files with Python/Pillow inside `shell` "
+            "and use `from sac_harness.tools import view_image; view_image(path)` if needed (do NOT call `view_image` as a top-level tool)."
+        )
         return "\n".join(lines)
-    lines = [sample.question.rstrip(), "", "Attached input images (accessible inside your workspace):"]
+    lines = [sample.question.rstrip(), "", "Attached input images (accessible in your current working directory):"]
     for ref in staged_images:
         lines.append(f"- {ref}")
-    lines.append("Use view_image(path) or Python/Pillow to inspect local image files if needed.")
+    lines.append(
+        "Use Python/Pillow and `from sac_harness.tools import view_image; view_image(path)` inside `shell` to inspect local image files if needed."
+    )
     return "\n".join(lines)
 
 
@@ -286,6 +311,9 @@ def _check_resume_compatibility(existing_snapshot: dict[str, Any], current: Eval
     if not isinstance(prev_cfg, dict):
         return
     mismatches: list[str] = []
+    prev_mode = prev_cfg.get("agent_mode") or "sac"
+    if prev_mode != current.agent_mode:
+        mismatches.append(f"agent_mode ({prev_mode!r} != {current.agent_mode!r})")
     prev_model = (prev_cfg.get("model") or {}).get("model")
     if prev_model and prev_model != current.model.model:
         mismatches.append(f"model ({prev_model!r} != {current.model.model!r})")
@@ -459,6 +487,27 @@ class EvalRunner:
         self.run_dir = Path(config.output_dir).resolve()
         self.run_id = config.run_id or self.run_dir.name
         self._lock = threading.Lock()
+        self._endpoints = config.model.resolved_base_urls()
+        self._endpoint_inflight = [0] * len(self._endpoints)
+        self._endpoint_rr = 0
+
+    def _acquire_endpoint(self) -> tuple[int, str]:
+        with self._lock:
+            min_load = min(self._endpoint_inflight)
+            n = len(self._endpoints)
+            chosen = self._endpoint_rr % n
+            for offset in range(n):
+                idx = (self._endpoint_rr + offset) % n
+                if self._endpoint_inflight[idx] == min_load:
+                    chosen = idx
+                    break
+            self._endpoint_inflight[chosen] += 1
+            self._endpoint_rr = (chosen + 1) % n
+            return chosen, self._endpoints[chosen]
+
+    def _release_endpoint(self, idx: int) -> None:
+        with self._lock:
+            self._endpoint_inflight[idx] = max(0, self._endpoint_inflight[idx] - 1)
 
     def _should_skip(self, sample: EvalSample, result_path: Path) -> bool:
         if not self.config.resume or not result_path.is_file():
@@ -498,8 +547,18 @@ class EvalRunner:
 
         staged_images, host_image_refs = _stage_sample_images(sample, workspace)
         attach_images = host_image_refs if (self.config.attach_input_images and host_image_refs) else None
-        task_prompt = _build_task_prompt(sample, staged_images, attached_directly=bool(attach_images))
-        model = self.model_factory(sample) if self.model_factory else OpenAIChatModel(self.config.model)
+        task_prompt = _build_task_prompt(
+            sample,
+            staged_images,
+            attached_directly=bool(attach_images),
+            agent_mode=self.config.agent_mode,
+        )
+        endpoint_idx, assigned_base_url = self._acquire_endpoint()
+        model = (
+            self.model_factory(sample)
+            if self.model_factory
+            else OpenAIChatModel(self.config.model.for_base_url(assigned_base_url))
+        )
 
         agent_cfg = AgentConfig(
             max_steps=self.config.max_steps,
@@ -507,8 +566,8 @@ class EvalRunner:
             shell_timeout_s=self.config.shell_timeout_s,
             wall_timeout_s=self.config.wall_timeout_s,
             max_observation_chars=self.config.max_observation_chars,
+            force_final_answer_on_limit=self.config.force_final_answer_on_limit,
         )
-        system_prompt = self.config.system_prompt or SYSTEM_PROMPT
 
         extra_env: dict[str, str] = {}
         if self.config.sac_harness_path and self.config.sandbox.backend != "docker":
@@ -529,21 +588,46 @@ class EvalRunner:
         }
 
         try:
-            env = create_environment(
-                workspace,
-                self.config.sandbox,
-                run_id=self.run_id,
-                sample_id=sample.sample_id,
-                extra_env=extra_env or None,
-            )
-            with env:
-                agent = Agent(model, env, config=agent_cfg, system_prompt=system_prompt)
+            if self.config.agent_mode == "react":
+                from sac_harness.react import REACT_SYSTEM_PROMPT, ReActAgent
+                from sac_harness.tools import SearchTools
+
+                sdk_tools = SearchTools.from_env(workspace=workspace, env=self.config.sandbox.env or None)
+                system_prompt = self.config.system_prompt or REACT_SYSTEM_PROMPT
+                agent = ReActAgent(model, sdk_tools, workspace, config=agent_cfg, system_prompt=system_prompt)
                 if attach_images:
-                    agent_result = agent.run(task_prompt, trace_dir=traces_dir, images=attach_images)
+                    agent_result = agent.run(
+                        task_prompt,
+                        trace_dir=traces_dir,
+                        images=attach_images,
+                        max_image_dim=self.config.max_input_image_dim,
+                    )
                 else:
                     agent_result = agent.run(task_prompt, trace_dir=traces_dir)
+            else:
+                system_prompt = self.config.system_prompt or SYSTEM_PROMPT
+                env = create_environment(
+                    workspace,
+                    self.config.sandbox,
+                    run_id=self.run_id,
+                    sample_id=sample.sample_id,
+                    extra_env=extra_env or None,
+                )
+                with env:
+                    agent = Agent(model, env, config=agent_cfg, system_prompt=system_prompt)
+                    if attach_images:
+                        agent_result = agent.run(
+                            task_prompt,
+                            trace_dir=traces_dir,
+                            images=attach_images,
+                            max_image_dim=self.config.max_input_image_dim,
+                        )
+                    else:
+                        agent_result = agent.run(task_prompt, trace_dir=traces_dir)
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
+        finally:
+            self._release_endpoint(endpoint_idx)
 
         elapsed = round(time.monotonic() - started, 3)
         tool_stats = extract_tool_stats(workspace)
@@ -559,12 +643,14 @@ class EvalRunner:
             "model_calls": agent_result.get("model_calls", 0),
             "actions": agent_result.get("actions", 0),
             "elapsed_s": elapsed,
-            "backend": self.config.sandbox.backend,
+            "agent_mode": self.config.agent_mode,
+            "backend": self.config.sandbox.backend if self.config.agent_mode == "sac" else "react",
+            "model_base_url": assigned_base_url,
             "agent_run_id": agent_result.get("run_id", ""),
             "trace_path": agent_result.get("trace_path", ""),
             "workspace": str(workspace),
             "tool_stats": tool_stats,
-            "error": error_msg,
+            "error": error_msg or agent_result.get("error", ""),
             "metadata": sample.metadata,
         }
         _atomic_write_json(result_path, record)

@@ -2,9 +2,11 @@
 import base64
 import io
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
+from uuid import uuid4
 
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 5_000_000
@@ -21,20 +23,27 @@ def _detect_raw_image_mime(payload: bytes) -> str | None:
     return None
 
 
-def encode_image_data_url(path: str | Path) -> str:
+def encode_image_data_url(
+    path: str | Path,
+    *,
+    max_dim: int | None = 1600,
+    max_input_bytes: int = 50_000_000,
+) -> str:
     """Encode a local image file as a validated `data:<mime>;base64,...` URL.
 
-    Uses Pillow when installed (supporting format conversion and pixel-count checks);
-    falls back to magic-byte validation for PNG/JPEG/WebP when Pillow is absent.
+    When Pillow is installed, automatically resizes oversized images so their
+    longest side is at most `max_dim` pixels (default 1600) and re-encodes/scales
+    if needed so the encoded attachment stays within `MAX_IMAGE_BYTES` (5 MB).
+    Falls back to magic-byte validation for PNG/JPEG/WebP when Pillow is absent.
     """
     source = Path(path).expanduser()
     if not source.is_absolute():
         source = Path(os.environ.get("SAC_WORKSPACE", os.getcwd())) / source
     source = source.resolve()
     with source.open("rb") as handle:
-        payload = handle.read(MAX_INPUT_BYTES + 1)
-    if len(payload) > MAX_INPUT_BYTES:
-        raise ValueError("Image input exceeds 20 MB; resize or crop it first")
+        payload = handle.read(max_input_bytes + 1)
+    if len(payload) > max_input_bytes:
+        raise ValueError(f"Image input exceeds {max_input_bytes // 1_000_000} MB")
     try:
         from PIL import Image
     except ImportError:
@@ -42,26 +51,63 @@ def encode_image_data_url(path: str | Path) -> str:
         if not mime:
             raise RuntimeError("Encoding non-PNG/JPEG/WebP images requires pip install 'sac-harness[media]'")
         if len(payload) > MAX_IMAGE_BYTES:
-            raise ValueError("Image attachment exceeds 5 MB; resize or crop it first")
+            raise ValueError("Image attachment exceeds 5 MB; install Pillow for automatic resizing")
         return f"data:{mime};base64," + base64.b64encode(payload).decode("ascii")
 
-    with Image.open(io.BytesIO(payload)) as image:
-        width, height = image.size
-        if width * height > 40_000_000:
-            raise ValueError("Image exceeds 40 million pixels; resize or crop it first")
-        image.load()
-        fmt = image.format
-        if fmt not in {"PNG", "JPEG", "WEBP"}:
-            output = io.BytesIO()
-            image.convert("RGBA").save(output, format="PNG")
-            payload, fmt = output.getvalue(), "PNG"
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    with Image.open(io.BytesIO(payload)) as raw_image:
+        raw_image.load()
+        fmt = raw_image.format
+        width, height = raw_image.size
+        needs_reencode = fmt not in {"PNG", "JPEG", "WEBP"} or len(payload) > MAX_IMAGE_BYTES
+        image = raw_image.copy()
+
+    if max_dim is not None and max_dim > 0 and max(width, height) > max_dim:
+        scale = max_dim / float(max(width, height))
+        new_size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
+        image = image.resize(new_size, resampling)
+        needs_reencode = True
+
+    if needs_reencode:
+        target_fmt = fmt if fmt in {"PNG", "JPEG", "WEBP"} else "PNG"
+        out = io.BytesIO()
+        if target_fmt == "JPEG":
+            image.convert("RGB").save(out, format="JPEG", quality=88, optimize=True)
+        elif target_fmt == "WEBP":
+            image.save(out, format="WEBP", quality=88)
+        else:
+            image.convert("RGBA").save(out, format="PNG", optimize=True)
+        payload, fmt = out.getvalue(), target_fmt
+
+        # If still over MAX_IMAGE_BYTES, compress as JPEG and downscale progressively.
+        if len(payload) > MAX_IMAGE_BYTES:
+            rgb = image.convert("RGB")
+            for scale_factor in (1.0, 0.8, 0.64, 0.5):
+                candidate = rgb if scale_factor == 1.0 else rgb.resize(
+                    (max(1, int(rgb.width * scale_factor)), max(1, int(rgb.height * scale_factor))),
+                    resampling,
+                )
+                for quality in (85, 75, 65):
+                    out = io.BytesIO()
+                    candidate.save(out, format="JPEG", quality=quality, optimize=True)
+                    payload, fmt = out.getvalue(), "JPEG"
+                    if len(payload) <= MAX_IMAGE_BYTES:
+                        break
+                if len(payload) <= MAX_IMAGE_BYTES:
+                    break
+
     if len(payload) > MAX_IMAGE_BYTES:
-        raise ValueError("Image attachment exceeds 5 MB; resize or crop it first")
+        raise ValueError("Image attachment exceeds 5 MB even after resizing")
     mime = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}[fmt]
     return f"data:{mime};base64," + base64.b64encode(payload).decode("ascii")
 
 
-def build_user_content(task: str | list[dict], images: list[str | Path | dict] | None = None) -> str | list[dict]:
+def build_user_content(
+    task: str | list[dict],
+    images: list[str | Path | dict] | None = None,
+    *,
+    max_image_dim: int | None = 1600,
+) -> str | list[dict]:
     """Build turn-0 Chat Completions user `content` for text-only or multimodal prompts.
 
     - Plain string without `images` returns `task` unchanged.
@@ -95,7 +141,7 @@ def build_user_content(task: str | list[dict], images: list[str | Path | dict] |
             if raw.startswith(("http://", "https://", "data:")):
                 url = raw
             else:
-                url = encode_image_data_url(item)
+                url = encode_image_data_url(item, max_dim=max_image_dim)
             blocks.append({"type": "image_url", "image_url": {"url": url}})
         else:
             raise ValueError(f"Unsupported image entry type: {type(item).__name__}")
@@ -149,6 +195,73 @@ def view_image(path: str | Path) -> dict:
             json.dump(record, handle)
         return {"queued": True, **metadata}
     raise ValueError("At most four images may be viewed per shell action")
+
+
+def crop_image(
+    path: str | Path,
+    left: float,
+    top: float,
+    right: float,
+    bottom: float,
+    *,
+    save_path: str | Path | None = None,
+    view: bool = True,
+) -> dict:
+    """Crop a local image using normalized [0.0, 1.0] coordinates and optionally attach it via `view_image`.
+
+    Matches `ReActAgent`'s `crop_image(path, left, top, right, bottom)` coordinate contract.
+    """
+    coords = (left, top, right, bottom)
+    if any(type(v) not in {int, float} or not math.isfinite(v) for v in coords):
+        raise ValueError("Crop coordinates must be finite numbers in [0.0, 1.0]")
+    l, t, r, b = (float(v) for v in coords)
+    if not (0.0 <= l < r <= 1.0 and 0.0 <= t < b <= 1.0):
+        raise ValueError("Coordinates must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1")
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError("crop_image requires pip install 'sac-harness[media]'") from exc
+
+    workspace = Path(os.environ.get("SAC_WORKSPACE", os.getcwd())).resolve()
+    source = Path(path).expanduser()
+    if not source.is_absolute():
+        source = workspace / source
+    source = source.resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"file not found: {path!r}")
+
+    if save_path is not None:
+        dest = Path(save_path).expanduser()
+        if not dest.is_absolute():
+            dest = workspace / dest
+        dest = dest.resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        crops_dir = workspace / "crops"
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        dest = crops_dir / f"crop_{uuid4().hex[:8]}.png"
+
+    with Image.open(source) as img:
+        w, h = img.size
+        x0 = max(0, min(w - 1, int(round(l * w))))
+        y0 = max(0, min(h - 1, int(round(t * h))))
+        x1 = max(x0 + 1, min(w, int(round(r * w))))
+        y1 = max(y0 + 1, min(h, int(round(b * h))))
+        cropped = img.crop((x0, y0, x1, y1))
+        cropped.save(dest, format="PNG")
+        cw, ch = cropped.size
+
+    try:
+        rel_path = str(dest.relative_to(workspace))
+    except ValueError:
+        rel_path = str(dest)
+
+    result = {"status": "ok", "saved_path": rel_path, "path": str(dest), "width": cw, "height": ch, "queued": False}
+    if view:
+        viewed = view_image(dest)
+        result.update(viewed)
+        result["saved_path"] = rel_path
+    return result
 
 
 class ImageObservationChannel:

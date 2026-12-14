@@ -389,3 +389,153 @@ class ToolsTests(unittest.TestCase):
         for value in (0, -1, True, 1.5):
             with self.assertRaises(ValueError):
                 self.tools(search_fetch_multiplier=value)
+
+    def test_blocked_url_patterns_and_fetch_enforcement(self):
+        items = [
+            {"title": "HF Viewer", "link": "https://huggingface.co/datasets/uclanlp/OpenVLHarness-Evaluation-Datasets", "snippet": "dataset"},
+            {"title": "GitHub Repo", "link": "https://github.com/uclanlp/OpenVLHarness", "snippet": "eval code"},
+            {"title": "Mirror Page", "link": "https://mirror.example/item/42", "snippet": "BrowseCompVL train row 15"},
+            {"title": "Clean Source", "link": "https://en.wikipedia.org/wiki/Rihanna", "snippet": "Singer"},
+        ]
+        transport = FakeTransport(Response(json.dumps({"organic": items}).encode(), "https://example.com", "application/json"))
+        sdk = self.tools(
+            transport=transport,
+            blocked_domains=("huggingface.co", "hf-mirror.com"),
+            blocked_url_patterns=("openvlharness", "browsecomp"),
+        )
+        res = sdk.search("rihanna", top_k=2)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual([r["title"] for r in res["results"]], ["Clean Source"])
+
+        # Direct fetch of blocked domain or blocked URL pattern fails before any network call
+        fetch_transport = FakeTransport(Response(b"should not be called", "https://example.com", "text/plain"))
+        sdk_fetch = self.tools(
+            transport=fetch_transport,
+            blocked_domains=("huggingface.co",),
+            blocked_url_patterns=("openvlharness",),
+        )
+        r1 = sdk_fetch.fetch("https://huggingface.co/datasets/uclanlp/foo")
+        r2 = sdk_fetch.fetch("https://github.com/uclanlp/OpenVLHarness")
+        r3 = sdk_fetch.reverse_image("https://huggingface.co/datasets/img.jpg")
+        self.assertEqual(r1["error"]["code"], "blocked_url")
+        self.assertEqual(r2["error"]["code"], "blocked_url")
+        self.assertEqual(r3["error"]["code"], "blocked_url")
+        self.assertEqual(len(fetch_transport.requests), 0)
+
+        # Redirect to a blocked domain is also rejected
+        redir_transport = FakeTransport(Response(
+            b'{"data": {"content": "leaked", "url": "https://huggingface.co/datasets/leak"}}',
+            "https://huggingface.co/datasets/leak",
+            "application/json",
+        ))
+        sdk_redir = self.tools(transport=redir_transport, blocked_domains=("huggingface.co",))
+        r4 = sdk_redir.fetch("https://short.example/abc")
+        self.assertEqual(r4["error"]["code"], "blocked_url")
+
+    def test_from_env_explicit_env_passes_network_and_blocklist_config(self):
+        with patch.dict("os.environ", {}, clear=True):
+            sdk = SearchTools.from_env(
+                workspace=self.path,
+                env={
+                    "SAC_SEARCH_BLOCKED_DOMAINS": "huggingface.co, hf-mirror.com",
+                    "SAC_SEARCH_BLOCKED_URL_PATTERNS": "OpenVLHarness, BrowseComp",
+                    "SAC_TOOL_TIMEOUT_S": "12",
+                    "SAC_TOOL_MAX_RETRIES": "0",
+                },
+            )
+        self.assertEqual(sdk.blocked_domains, ("huggingface.co", "hf-mirror.com"))
+        self.assertEqual(sdk.blocked_url_patterns, ("openvlharness", "browsecomp"))
+        self.assertEqual(sdk.timeout_s, 12.0)
+        self.assertEqual(sdk.max_retries, 0)
+
+    def test_tool_result_find_grep_outline_slice_and_batch(self):
+        table_page = (
+            "# Age of Empires II: Definitive Edition\n\n"
+            + ("Intro filler. " * 350)
+            + "\n## Expansions\n"
+            + "| Year | Expansion |\n"
+            + "| 2024 | *Victors and Vanquished* |\n"
+            + "|  | *Chronicles: Battle for Greece* |\n"
+            + "| 2025 | *The Three Kingdoms* |\n"
+            + "|  | *Chronicles: Alexander the Great* |\n"
+            + "| 2026 | *The Last Chieftains* |\n"
+        )
+        body = json.dumps({"data": {"title": "AoE2 DE", "content": table_page,
+                                    "url": "https://en.wikipedia.org/wiki/AoE2"}}).encode()
+        sdk = SearchTools(self.path, api_key="test-secret", reader_url="https://reader.example",
+                          transport=FakeTransport(Response(body, "https://reader.example", "application/json")))
+        page = sdk.fetch("https://en.wikipedia.org/wiki/AoE2")
+
+        # Long page __str__ shows 3,000 chars + headings outline + page.find hint
+        rendered = str(page)
+        self.assertIn("## Expansions", rendered)
+        self.assertIn("page.find(", rendered)
+        self.assertLess(len(rendered), 4500)
+
+        # page.find preserves adjacent table rows (cannot drop *The Three Kingdoms*)
+        found = page.find("Battle for Greece")
+        self.assertIn("Chronicles: Battle for Greece", found)
+        self.assertIn("The Three Kingdoms", found)
+        self.assertIn("Chronicles: Alexander the Great", found)
+
+        # Token fallback when punctuation differs
+        found_fallback = page.find("Chronicles Battle Greece")
+        self.assertIn("The Three Kingdoms", found_fallback)
+
+        # page.grep preserves ±context_lines around match
+        grepped = page.grep(r"Battle for Greece", context_lines=2)
+        self.assertIn("The Three Kingdoms", grepped)
+        self.assertIn("invalid regex", page.grep("[unclosed"))
+
+        # page.outline lists headings
+        self.assertIn("## Expansions", page.outline())
+
+        # Slice support on ToolResult
+        self.assertTrue(page[:20].startswith("# Age of Empires II"))
+        self.assertTrue(page.text.startswith("# Age of Empires II"))
+
+        # Distinct non-overlapping windows: many matches at top must not hide a later match
+        repeated_top = ("Chronicles intro. " * 20) + ("\n" + "filler line " * 300) + "\nChronicles late target: The Three Kingdoms\n"
+        body2 = json.dumps({"data": {"title": "Long", "content": repeated_top,
+                                     "url": "https://example.com/long"}}).encode()
+        sdk2 = SearchTools(self.path, api_key="test-secret", reader_url="https://reader.example",
+                           transport=FakeTransport(Response(body2, "https://reader.example", "application/json")))
+        long_page = sdk2.fetch("https://example.com/long")
+        self.assertIn("The Three Kingdoms", long_page.find("Chronicles"))
+
+        # BatchResult.find works across fetch.many
+        pages = sdk.fetch_many(["https://en.wikipedia.org/wiki/AoE2"])
+        self.assertIn("The Three Kingdoms", pages.find("Battle for Greece"))
+
+        # Error ToolResult handles find/grep/outline gracefully without KeyError
+        err_sdk = self.tools(transport=FakeTransport(error=ToolError("timeout", "timed out")), max_retries=0)
+        err_page = err_sdk.fetch("https://example.com/fail")
+        self.assertIn("[error]", err_page.find("anything"))
+        self.assertIn("[error]", err_page.grep("anything"))
+        self.assertIn("[error]", err_page.outline())
+
+    def test_fetch_local_cache_reuses_content_without_network_or_budget(self):
+        transport = FakeTransport(Response(b"<title>Cached</title><p>Hello cached world</p>",
+                                           "https://example.com/doc", "text/html"))
+        with patch.dict("os.environ", {"SAC_CACHE_FETCH": "true", "SAC_MAX_FETCH": "1"}, clear=True):
+            sdk = SearchTools.from_env(workspace=self.path)
+        sdk.reader_url = None
+        sdk.transport = transport
+
+        first = sdk.fetch("https://example.com/doc")
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(len(transport.requests), 1)
+
+        # Second fetch succeeds from local cache despite max_fetch=1 and 0 extra network calls!
+        second = sdk.fetch("https://example.com/doc#section2")
+        self.assertEqual(second["status"], "ok")
+        self.assertTrue(second.get("cached"))
+        self.assertEqual(second["content"], first["content"])
+        self.assertEqual(len(transport.requests), 1)
+
+        # Explicit save=True export also works on cached hit
+        exported = sdk.fetch("https://example.com/doc", save=True, save_path="notes/cached.txt")
+        self.assertEqual(exported["status"], "ok")
+        self.assertTrue(exported["saved"])
+        self.assertEqual(Path(exported["text_path"]).read_text(encoding="utf-8"), first["content"])
+        self.assertEqual(len(transport.requests), 1)

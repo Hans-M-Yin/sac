@@ -143,7 +143,7 @@ def _build_child_env(
             if key in os.environ:
                 env[key] = os.environ[key]
     for key in sandbox_config.passthrough_env_keys:
-        if key in os.environ and os.environ[key]:
+        if key in os.environ:
             env[key] = os.environ[key]
     env.update(sandbox_config.env)
     if extra_env:

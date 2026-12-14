@@ -100,10 +100,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     elif args.disable_thinking:
         enable_thinking = False
 
+    raw_model_urls = args.model_base_url or [os.environ.get("MODEL_BASE_URL", "http://127.0.0.1:8000/v1")]
+    parsed_model_urls = [u.strip() for item in raw_model_urls for u in item.split(",") if u.strip()]
+    if not parsed_model_urls:
+        raise ValueError("At least one --model-base-url must be provided")
+
     config = EvalConfig(
         dataset_path=args.dataset,
         output_dir=args.output_dir,
         run_id=args.run_id or "",
+        agent_mode=args.agent_mode,
         concurrency=args.concurrency,
         resume=not args.no_resume,
         retry_errors=args.retry_errors,
@@ -119,10 +125,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         wall_timeout_s=args.wall_timeout,
         max_observation_chars=args.max_observation_chars,
         attach_input_images=not args.no_attach_input_images,
+        max_input_image_dim=(args.max_input_image_dim if args.max_input_image_dim and args.max_input_image_dim > 0 else None),
+        force_final_answer_on_limit=not args.no_force_final_answer,
         system_prompt=system_prompt,
         sac_harness_path=args.sac_harness_path,
         model=ModelConfig(
-            base_url=args.model_base_url,
+            base_url=parsed_model_urls[0],
+            base_urls=parsed_model_urls if len(parsed_model_urls) > 1 else [],
             model=args.model_name,
             api_key=args.model_api_key or os.environ.get("MODEL_API_KEY", ""),
             max_tokens=args.max_tokens,
@@ -174,6 +183,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_judge(args: argparse.Namespace) -> int:
     judge_prompt = Path(args.judge_prompt_file).read_text(encoding="utf-8") if args.judge_prompt_file else None
+    enable_thinking: bool | None = None
+    if args.enable_thinking:
+        enable_thinking = True
+    elif args.disable_thinking:
+        enable_thinking = False
     cfg = JudgeConfig(
         mode=args.mode,
         prompt_style=args.prompt_style,
@@ -182,6 +196,8 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         api_key=args.api_key or os.environ.get("JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
         timeout_s=args.timeout,
         concurrency=args.concurrency,
+        max_tokens=args.max_tokens,
+        enable_thinking=enable_thinking,
         extract_answer=not args.no_extract_answer,
         answer_file=args.answer_file,
         prompt_template=judge_prompt,
@@ -216,6 +232,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--dataset", required=True, help="Dataset file (.jsonl/.json/.csv/.parquet) or directory of datasets")
     p_run.add_argument("--output-dir", required=True, help="Directory to store run artifacts")
     p_run.add_argument("--run-id", default="", help="Optional run identifier (used for Docker container labels)")
+    p_run.add_argument(
+        "--agent-mode",
+        choices=["sac", "react"],
+        default="sac",
+        help="Agent harness mode: 'sac' (Search-as-Code shell) or 'react' (declarative 6-tool ReAct baseline)",
+    )
     p_run.add_argument("--concurrency", type=int, default=4, help="Parallel rollouts")
     p_run.add_argument("--no-resume", action="store_true", help="Re-run samples even if result.json exists")
     p_run.add_argument("--retry-errors", action="store_true", help="Re-run retryable failed samples when resuming")
@@ -227,20 +249,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--source", default=None, help="Filter to a specific benchmark source")
 
     # agent limits
-    p_run.add_argument("--max-steps", type=int, default=20)
-    p_run.add_argument("--max-actions", type=int, default=40)
+    p_run.add_argument("--max-steps", type=int, default=100)
+    p_run.add_argument("--max-actions", type=int, default=150)
     p_run.add_argument("--shell-timeout", type=float, default=60.0)
-    p_run.add_argument("--wall-timeout", type=float, default=300.0)
+    p_run.add_argument("--wall-timeout", type=float, default=1800.0)
     p_run.add_argument("--max-observation-chars", type=int, default=16000)
     p_run.add_argument("--no-attach-input-images", action="store_true", help="Only save input images to workspace/inputs/ without attaching them to turn-0 user message")
+    p_run.add_argument("--max-input-image-dim", type=int, default=1600, help="Resize turn-0 input images so longest side <= N px (0 disables)")
+    p_run.add_argument("--no-force-final-answer", action="store_true", help="Disable forced final-answer turn when hitting step/action limit")
     p_run.add_argument("--system-prompt-file", default=None)
     p_run.add_argument("--sac-harness-path", default=None, help="Path to sac-harness/sac-harness package root")
 
-    # model (opt-in sampling params: omitted unless explicitly passed)
-    p_run.add_argument("--model-base-url", default=os.environ.get("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"))
+    # model (opt-in sampling params: omitted unless explicitly passed; max_tokens defaults to 16000)
+    p_run.add_argument(
+        "--model-base-url",
+        action="append",
+        default=None,
+        help="OpenAI-compatible base URL (repeatable or comma-separated for multi-replica load balancing)",
+    )
     p_run.add_argument("--model-name", default=os.environ.get("MODEL_NAME", "sac-model"))
     p_run.add_argument("--model-api-key", default="")
-    p_run.add_argument("--max-tokens", type=int, default=None)
+    p_run.add_argument("--max-tokens", type=int, default=16000)
     p_run.add_argument("--temperature", type=float, default=None)
     p_run.add_argument("--top-p", type=float, default=None)
     p_run.add_argument("--top-k", type=int, default=None)
@@ -291,6 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_judge.add_argument("--api-key", default="")
     p_judge.add_argument("--timeout", type=float, default=60.0)
     p_judge.add_argument("--concurrency", type=int, default=8)
+    p_judge.add_argument("--max-tokens", type=int, default=1024)
+    judge_thinking = p_judge.add_mutually_exclusive_group()
+    judge_thinking.add_argument("--enable-thinking", action="store_true")
+    judge_thinking.add_argument("--disable-thinking", action="store_true")
     p_judge.add_argument("--judge-prompt-file", default=None)
     p_judge.add_argument("--answer-file", default=None)
     p_judge.add_argument("--no-extract-answer", action="store_true")
