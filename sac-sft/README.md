@@ -2,6 +2,8 @@
 
 输入为已写好的自然语言问题。默认教师是 OpenAI 兼容接口上的 `kimi-k3.1-pro`，可通过 `--model` 更换。教师用仓库原有的 `Agent`、`shell` 和 Python SDK 实际检索、读页、执行代码。当前仅支持文本任务。
 
+另有[全信息模拟链路](simulation/README.md)，可把完整出题轨迹、答案和证据交给教师编写模拟示范。两种模式各有独立入口和输出。
+
 ## 运行
 
 从仓库根目录运行，需要 Linux、Python 3.11+、可创建用户命名空间的 bubblewrap。通过进程环境注入同一提供方的一对变量 `SAC_TEACHER_BASE_URL` 和 `SAC_TEACHER_API_KEY`。地址应包含 API 版本路径。也可用 `HUAXIA_` 或 `MOONSHOT_` 前缀。程序不读取密钥文件。
