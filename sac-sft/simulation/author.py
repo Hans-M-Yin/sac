@@ -15,6 +15,8 @@ Work forward from those. Never put an unseen answer or unseen URL into code.
 Write natural, concise, usable Python. No fake SDK implementations, network clients,
 subprocesses or shell commands. Each step starts a fresh Python process. Persist
 intermediate data as JSON in relative files to use it in subsequent steps.
+The SDK status field is exactly 'ok' on success and 'error' on failure. Successful
+search returns a dict with results, successful fetch returns a dict with content.
 
 Return exactly one JSON object with keys "steps" and "final", no Markdown.
 Each step has exactly "kind", "python" (plain multiline Python 3 source) and
@@ -46,7 +48,9 @@ paste a name dictionary or candidate table into code. Derive names from search
 titles, fetched text, or URL slugs (replace underscores with spaces).
 "final" is an object with "answer" and "evidence" in the runtime format. Each
 quote must be a contiguous extract of at least 12 characters from the matching
-fetch stdout. Cite all required_urls and the decisive evidence.
+fetch stdout. Each quote must also occur inside a SINGLE provided source text.
+Never combine two separately supplied excerpts into one quote, even for the same
+URL. Use multiple evidence entries. Cite all required_urls and decisive evidence.
 """
 
 

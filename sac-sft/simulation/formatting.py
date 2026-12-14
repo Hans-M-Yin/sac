@@ -36,6 +36,12 @@ def code_check(code, kind, answers):
     permitted = {"json", "re", "collections", "itertools", "statistics", "math", "datetime",
                  "pathlib", "urllib.parse", "csv", "io", "decimal", "operator", "functools", "string", "unicodedata"}
     for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and kind in {"search", "fetch"}:
+            literals = {s.value for s in ast.walk(node) if isinstance(s, ast.Constant)
+                        and isinstance(s.value, str)}
+            if "status" in literals:
+                check(not literals.intersection({"success", "successful", "OK", "failed", "failure"}),
+                      "invalid_sdk_status")
         if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Compare, ast.comprehension)):
             tests = node.ifs if isinstance(node, ast.comprehension) else [getattr(node, "test", node)]
             for test in tests:

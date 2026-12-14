@@ -103,6 +103,11 @@ class Simulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "quote_not_in_matching_fetch"):
             self.render()
 
+    def test_wrong_sdk_status(self):
+        self.steps[1]["python"] += "\nif d.get('status') != 'success': raise ValueError"
+        with self.assertRaisesRegex(ValueError, "invalid_sdk_status"):
+            self.render()
+
     def test_reject_answer_specific_extraction(self):
         self.task["answer"] = "Itaipu Dam"
         self.steps[1]["python"] += "\nif d['final_url'].endswith('/Itaipu_Dam'): print('special')"
