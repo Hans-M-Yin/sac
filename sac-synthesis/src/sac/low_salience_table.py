@@ -16,6 +16,8 @@ Implements the Low-Salience, High-Falsifiability principle:
 from __future__ import annotations
 
 import datetime as dt
+import re
+from decimal import Decimal, InvalidOperation
 import itertools
 import math
 import statistics
@@ -23,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .evidence_store import EvidenceVault
+from .evidence_store import EvidenceVault, is_web_source
 from .mini_wiki_validator import (
     COOCCURRENCE_WINDOW_CHARS,
     MIN_QUOTE_CHARS,
@@ -143,32 +145,31 @@ def parse_typed_value(raw_value: Any, col_type: str) -> tuple[Any, float | None]
             return False, 0.0
         return None, None
     if ct in ("quantity", "ordinal_id"):
-        if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
-            v = float(raw_value)
-            return v, v
-        s = str(raw_value).replace(",", "").strip()
+        raw = str(raw_value).strip()
+        if not re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?", raw):
+            return None, None
         try:
-            v = float(s)
-            return v, v
+            numeric = Decimal(raw.replace(",", ""))
+            number = float(numeric)
+        except (InvalidOperation, OverflowError):
+            return None, None
+        if not math.isfinite(number) or Decimal(str(number)) != numeric:
+            return None, None
+        if ct == "ordinal_id" and not number.is_integer():
+            return None, None
+        return number, number
+    if ct == "date":
+        raw = str(raw_value).strip()
+        if re.fullmatch(r"\d{4}", raw) and 1 <= int(raw) <= 9999:
+            return int(raw), float(raw)
+        # A month is not a specific day. Never invent a missing day for ranking.
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+            return None, None
+        try:
+            date = dt.date.fromisoformat(raw)
         except ValueError:
             return None, None
-    if ct == "date":
-        s = str(raw_value).strip()
-        if not s:
-            return None, None
-        # Support YYYY, YYYY-MM, YYYY-MM-DD
-        parts = s.split("-")
-        try:
-            year = int(parts[0])
-            if len(parts) == 1:
-                return year, float(year)
-            month = int(parts[1])
-            day = int(parts[2]) if len(parts) >= 3 else 1
-            d = dt.date(year, month, day)
-            # Store ISO string + exact ordinal day for sorting/comparison
-            return d.isoformat(), float(d.toordinal())
-        except Exception:
-            return None, None
+        return raw, float(date.toordinal())
     if ct == "string_list":
         items: list[str] = []
         if isinstance(raw_value, (list, tuple, set)):
@@ -294,6 +295,29 @@ class ValidatedFactTable:
         return known / len(eids)
 
 
+def _quote_supports_value(column: ColumnSpec, value: Any, quote: str) -> bool:
+    """Check literal typed values, not general semantic entailment."""
+    if column.col_type in {"quantity", "ordinal_id"}:
+        numbers = re.findall(r"(?<![\w.])[+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?(?!\w|\.\d)", quote)
+        return any(parse_typed_value(n, column.col_type)[0] == value for n in numbers)
+    if column.col_type == "date":
+        if isinstance(value, int):
+            return bool(re.search(rf"(?<!\d){value:04d}(?!\d)", quote))
+        day = dt.date.fromisoformat(value)
+        month_names = f"(?:{day:%B}|{day:%b})"
+        formats = [
+            rf"{day.year:04d}[-/]0?{day.month}[-/]0?{day.day}",
+            rf"0?{day.month}/0?{day.day}/{day.year:04d}",
+            rf"{month_names}\.?\s+0?{day.day},?\s+{day.year:04d}",
+            rf"0?{day.day}\s+{month_names}\.?,?\s+{day.year:04d}",
+        ]
+        return any(re.search(rf"(?<!\w){pattern}(?!\w)", quote, re.I) for pattern in formats)
+    if column.col_type == "boolean" and column.source_scope != "external_registry":
+        words = r"true|yes|1" if value else r"false|no|0"
+        return bool(re.search(rf"\b(?:{words})\b", quote, re.I))
+    return True
+
+
 def validate_fact_table(
     raw_table: dict[str, Any],
     doc_index: DocTextIndex,
@@ -323,6 +347,8 @@ def validate_fact_table(
         cname = str(c.get("name") or "").strip()
         if not cname:
             continue
+        if any(c.name == cname for c in columns):
+            raise ValueError(f"Duplicate fact column: {cname}")
         columns.append(
             ColumnSpec(
                 name=cname,
@@ -353,9 +379,12 @@ def validate_fact_table(
     for row in raw_table.get("rows") or []:
         rid = str(row.get("entity_id") or "").strip()
         rname = str(row.get("entity_name") or "").strip().lower()
-        ent = entity_by_id.get(rid) or entity_by_name.get(rname)
-        if ent is not None:
-            raw_rows_by_eid[ent.node_id] = row
+        ent = entity_by_id.get(rid) if rid else entity_by_name.get(rname)
+        if ent is None or (rname and rname != (ent.title or "").strip().lower()):
+            raise ValueError("Fact row does not match the entity snapshot")
+        if ent.node_id in raw_rows_by_eid:
+            raise ValueError(f"Duplicate fact row: {ent.node_id}")
+        raw_rows_by_eid[ent.node_id] = row
 
     cells: dict[str, dict[str, ValidatedCell]] = {}
     total_checked = 0
@@ -391,6 +420,8 @@ def validate_fact_table(
                 fail_reason = f"unparseable_value_for_{col.col_type}"
             elif doc_obj is None:
                 fail_reason = "doc_id_not_indexed"
+            elif not is_web_source(doc_obj.url):
+                fail_reason = "missing_web_source_url"
             elif len(quote) < MIN_QUOTE_CHARS:
                 fail_reason = f"quote_too_short(<{MIN_QUOTE_CHARS})"
             else:
@@ -398,7 +429,9 @@ def validate_fact_table(
                 norm_q = _norm_for_substring(quote)
                 if not norm_doc or not norm_q or norm_doc.find(norm_q) < 0:
                     fail_reason = "quote_not_found_in_archived_doc"
-                elif did in shared_doc_ids:
+                elif not _quote_supports_value(col, val, quote):
+                    fail_reason = "value_not_supported_by_quote"
+                elif did in shared_doc_ids or col.source_scope == "external_registry":
                     tokens = _entity_anchor_tokens(ename)
                     # Deterministic closed-registry absence check: for boolean external_registry membership
                     # columns with value=False, prove the entity is genuinely absent from the archived registry!
@@ -407,8 +440,10 @@ def validate_fact_table(
                         and val is False
                         and col.source_scope == "external_registry"
                     )
-                    if is_registry_absence:
-                        if tokens and any(t in norm_doc for t in tokens):
+                    if not tokens:
+                        fail_reason = "no_entity_anchor"
+                    elif is_registry_absence:
+                        if any(t in norm_doc for t in tokens):
                             fail_reason = "entity_actually_present_in_registry_doc"
                     elif tokens:
                         pos = 0
@@ -604,6 +639,8 @@ def _build_low_salience_predicates(
                     )
         elif col.col_type in ("quantity", "ordinal_id", "date"):
             nums = sorted({c.numeric_key for c in known_cells if c.numeric_key is not None})
+            if col.col_type == "date" and len({type(c.value) for c in known_cells}) > 1:
+                continue
             if len(nums) < 4:
                 continue
             # Use clean quartile / median thresholds so predicates are natural & low-salience
@@ -876,7 +913,7 @@ def _discover_order_and_wrapped_specs(
                         verdict=verdict,
                         extracted_value={
                             **{c: table.cells[eid][c].value for c in value_cols},
-                            metric_label: round(val_by_eid[eid], 4),
+                            **({metric_label: val_by_eid[eid]} if metric_label not in value_cols else {}),
                         },
                         raw_quote=v0.verbatim_quote,
                         source_url=v0.resolved_url,
@@ -891,6 +928,8 @@ def _discover_order_and_wrapped_specs(
             if scope_pred is not None and scope_pred.col_name == col.name:
                 continue
             if table.column_coverage(col.name, scope_eids) < 1.0:
+                continue
+            if col.col_type == "date" and len({type(table.cells[e][col.name].value) for e in scope_eids}) > 1:
                 continue
             vals = {eid: float(table.cells[eid][col.name].numeric_key) for eid in scope_eids}
             ordered = sorted(scope_eids, key=lambda e: vals[e])
@@ -913,8 +952,8 @@ def _discover_order_and_wrapped_specs(
                 ("2nd_lowest", 1, 2.0),
                 ("minimum", 0, 1.5),
             ]
-            if scope_pred is not None:
-                order_ops.append(("maximum", -1, 1.7))
+            # Include full-set maximum only as a counterfactual for scoped maxima.
+            order_ops.append(("maximum", -1, 1.7))
 
             for op_name, idx_pos, base_score in order_ops:
                 target_eid = ordered[idx_pos]
@@ -1008,6 +1047,10 @@ def _discover_order_and_wrapped_specs(
                 by_gap = sorted(ordered[1:], key=lambda e: gaps[e], reverse=True)
                 if len(by_gap) >= 2 and gaps[by_gap[0]] > gaps[by_gap[1]] * 1.15 and gaps[by_gap[0]] > 0:
                     target_eid = by_gap[0]
+                    # A tied upper endpoint would select whichever row came first.
+                    if sum(math.isclose(v, vals[target_eid], rel_tol=1e-9, abs_tol=1e-9)
+                           for v in vals.values()) != 1:
+                        continue
                     checks = _build_checks_for_ranked(scope_pred, scope_eids, gaps, target_eid, [col.name], "gap_from_prev")
                     results.append(
                         HeavyEdgeCandidateSpec(
@@ -1044,6 +1087,9 @@ def _discover_order_and_wrapped_specs(
             for c1, c2 in itertools.combinations(cardinal_cols, 2):
                 if table.column_coverage(c1.name, scope_eids) < 1.0 or table.column_coverage(c2.name, scope_eids) < 1.0:
                     continue
+                if any(c.col_type == "date" and len({type(table.cells[e][c.name].value)
+                       for e in scope_eids}) > 1 for c in (c1, c2)):
+                    continue
                 v1 = {e: float(table.cells[e][c1.name].numeric_key) for e in scope_eids}
                 v2 = {e: float(table.cells[e][c2.name].numeric_key) for e in scope_eids}
                 rho = spearman_rank_corr([v1[e] for e in scope_eids], [v2[e] for e in scope_eids])
@@ -1057,11 +1103,12 @@ def _discover_order_and_wrapped_specs(
                     c1.col_type == "quantity"
                     and c2.col_type == "quantity"
                     and abs(rho) <= max_collinearity_rho
+                    and all(x > 0 for x in v1.values())
                     and all(x > 0 for x in v2.values())
                 ):
                     ratios = {e: v1[e] / v2[e] for e in scope_eids}
                     ord_r = sorted(scope_eids, key=lambda e: ratios[e], reverse=True)
-                    if len(ord_r) >= 3 and ratios[ord_r[0]] > ratios[ord_r[1]] * 1.03:
+                    if len(ord_r) >= 3 and math.isfinite(ratios[ord_r[0]]) and ratios[ord_r[0]] > ratios[ord_r[1]] * 1.03:
                         target_eid = ord_r[0]
                         checks = _build_checks_for_ranked(scope_pred, scope_eids, ratios, target_eid, [c1.name, c2.name], f"{c1.name}_per_{c2.name}")
                         results.append(
@@ -1152,10 +1199,9 @@ def _discover_order_and_wrapped_specs(
 
                 # 2c. Composite Borda rank ONLY across genuinely non-collinear cardinal columns (|rho| <= 0.80!)
                 if abs(rho) <= max_collinearity_rho:
-                    r1_order = sorted(scope_eids, key=lambda e: v1[e], reverse=True)
-                    r2_order = sorted(scope_eids, key=lambda e: v2[e], reverse=True)
-                    r1 = {e: i + 1 for i, e in enumerate(r1_order)}
-                    r2 = {e: i + 1 for i, e in enumerate(r2_order)}
+                    # Equal values share a rank, independent of the input order.
+                    r1 = dict(zip(scope_eids, _average_ranks([-v1[e] for e in scope_eids])))
+                    r2 = dict(zip(scope_eids, _average_ranks([-v2[e] for e in scope_eids])))
                     borda = {e: float(r1[e] + r2[e]) for e in scope_eids}
                     ord_b = sorted(scope_eids, key=lambda e: borda[e])
                     if len(ord_b) >= 4 and borda[ord_b[0]] < borda[ord_b[1]]:
@@ -1212,6 +1258,20 @@ def discover_heavy_edge_specs(
     )
     if not all_specs:
         return []
+
+    # Leave out the scope condition when the full-set operation is evaluable.
+    # With incomplete coverage, absence of a full-set result proves nothing.
+    def operation_key(spec: HeavyEdgeCandidateSpec) -> tuple:
+        criteria = spec.scope_and_criteria
+        return (spec.operator_family, criteria["operator"], spec.dst_entity_id,
+                tuple(spec.columns_used[1:] if criteria.get("scope_predicate") else spec.columns_used))
+
+    unfiltered = {operation_key(spec) for spec in all_specs
+                  if spec.scope_and_criteria.get("scope") == "full_set"}
+    all_specs = [spec for spec in all_specs
+                 if not (spec.scope_and_criteria.get("scope") == "full_set"
+                         and spec.scope_and_criteria["operator"] == "order_stat:maximum")
+                 and (not spec.scope_and_criteria.get("scope_predicate") or operation_key(spec) not in unfiltered)]
 
     # Sort deterministically by score desc, then distinct operator family / target name
     all_specs.sort(key=lambda s: (-s.quality_score, s.operator_family, s.dst_entity_name))

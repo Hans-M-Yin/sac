@@ -38,6 +38,18 @@ USER_AGENT = (
 )
 
 
+def is_web_source(url: str) -> bool:
+    try:
+        if not isinstance(url, str) or any(c.isspace() for c in url):
+            return False
+        parts = urllib.parse.urlsplit(url)
+        _ = parts.port  # Raises on malformed or out-of-range ports.
+        return (parts.scheme in {"http", "https"} and bool(parts.hostname)
+                and parts.username is None and parts.password is None)
+    except ValueError:
+        return False
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -202,6 +214,8 @@ class EvidenceVault:
         status_code: int = 200,
         metadata: dict[str, Any] | None = None,
     ) -> DocRecord:
+        if kind == "webpage" and not is_web_source(url):
+            raise ValueError("Web evidence requires the original HTTP(S) source URL")
         doc_id = self._next_doc_id()
         rel_path = Path("docs") / f"{doc_id}.txt"
         full_path = self.job_dir / rel_path
@@ -251,6 +265,8 @@ class EvidenceVault:
     def fetch_url(self, url: str, *, force_refresh: bool = False) -> DocRecord:
         """Fetch an open-web URL, convert to clean text, and archive under a stable doc_id."""
         norm_url = url.strip()
+        if not is_web_source(norm_url):
+            raise ValueError("Only HTTP(S) evidence URLs are supported")
         if not force_refresh and norm_url in self._url_to_doc_id:
             return self._docs[self._url_to_doc_id[norm_url]]
 

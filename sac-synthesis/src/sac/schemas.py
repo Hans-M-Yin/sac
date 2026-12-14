@@ -318,8 +318,13 @@ class ShortcutAudit:
     detail: str | None = None
 
     @property
-    def has_shortcut(self) -> bool:
-        return bool(self.closed_book_solved) or bool(self.direct_search_solved)
+    def has_shortcut(self) -> bool | None:
+        results = (self.closed_book_solved, self.direct_search_solved)
+        if any(value is True for value in results):
+            return True
+        if all(value is False for value in results):
+            return False
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         data = _dc_to_dict(self)
