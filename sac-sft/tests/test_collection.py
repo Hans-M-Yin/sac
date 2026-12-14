@@ -9,7 +9,7 @@ import unittest
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from teacher import Agent, GuidedModel, MARKER, PUBLIC
-from quality import tasks_from, verify
+from quality import public_system_message, tasks_from, trace_messages, verify
 from retrieval import Environment, Recorder, broker, load_corpus
 
 
@@ -71,6 +71,34 @@ class Tests(unittest.TestCase):
     def test_no_unsearched_page(self):
         with self.assertRaises(ValueError):
             Recorder(self.docs, self.root).fetch(self.task["required_urls"][0])
+
+    def test_trace_formats(self):
+        first = [dict(role="system", content=PUBLIC), dict(role="user", content="task")]
+        extra = [dict(role="assistant", content="call"), dict(role="tool", content="result")]
+        answer = dict(role="assistant", content="answer")
+        start = dict(event="model_request", messages=first)
+        finish = dict(event="model_response", message=answer)
+        for follow in [dict(event="model_request", messages=first + extra),
+                       dict(event="model_request", messages=extra, delta=True, message_count=4)]:
+            self.assertEqual(trace_messages([start, follow, finish]), first + extra + [answer])
+        with self.assertRaisesRegex(ValueError, "incomplete_trace_delta"):
+            trace_messages([start, dict(follow, message_count=5), finish])
+        with self.assertRaisesRegex(ValueError, "incomplete_trace"):
+            trace_messages([start, finish, follow])
+        self.assertFalse(public_system_message(dict(role="system", content=PUBLIC + "private data")))
+
+    def test_model_error_redaction(self):
+        class FailingClient:
+            def query(self, messages, **kwargs):
+                raise RuntimeError("Model HTTP 400: " + messages[0]["content"])
+
+        model = GuidedModel(FailingClient(), "author-only material")
+        agent = Agent(model, None, system_prompt=PUBLIC)
+        result = agent.run("task", trace_dir=self.root / "traces")
+        self.assertEqual(result["termination_reason"], "model_error")
+        trace = Path(result["trace_path"]).read_text()
+        self.assertIn("Model HTTP 400", trace)
+        self.assertNotIn("author-only material", trace)
 
     def test_empty_trajectory(self):
         with self.assertRaisesRegex(ValueError, "step_limit"):

@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from teacher import PUBLIC, TOOLS
-from quality import check, norm
+from quality import check, norm, public_system_message
 
 
 LOSS_SCALE = "default+ignore_empty_think"
@@ -25,7 +25,7 @@ def validate(row, mode):
         check(mode == "real" and "provenance" not in row, "wrong source flag")
     check(set(row) <= {"messages", "tools", "provenance"} and row["tools"] == TOOLS, "unexpected fields/tools")
     m = row["messages"]
-    check(len(m) >= 5 and m[0] == {"role": "system", "content": PUBLIC} and
+    check(len(m) >= 5 and public_system_message(m[0]) and
           m[1]["role"] == "user" and set(m[1]) == {"role", "content"} and m[1]["content"].strip(),
           "bad runtime prompt")
     check(m[-1]["role"] == "assistant" and set(m[-1]) == {"role", "content"}, "bad final message")

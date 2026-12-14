@@ -1,4 +1,5 @@
 """Conservative acceptance checks for text-only expert trajectories."""
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -76,17 +77,47 @@ def sdk_calls(directory):
             yield name, data
 
 
+# Public system prompt emitted by wza before the v5 harness update (a1d8638).
+# Keep archived demonstrations intact without allowing arbitrary system messages.
+_LEGACY_PUBLIC_SHA256 = "536ea48d86d20bcc4f5682c378b9fe7ae52f45bf545a4d9764f17842abbd4fcc"
+
+
+def public_system_message(message):
+    if set(message) != {"role", "content"} or message["role"] != "system":
+        return False
+    text = message["content"]
+    return isinstance(text, str) and (text == PUBLIC or sha256(text.encode()).hexdigest() == _LEGACY_PUBLIC_SHA256)
+
+
+def trace_messages(events):
+    """Recover the last model input and final reply from full or incremental logs."""
+    messages = []
+    reply = None
+    for event in events:
+        if event["event"] == "model_request":
+            chunk = event["messages"]
+            if event.get("delta"):
+                check(messages and len(messages) + len(chunk) == event.get("message_count"),
+                      "incomplete_trace_delta")
+                messages.extend(chunk)
+            else:
+                messages = list(chunk)
+            reply = None
+        elif event["event"] == "model_response":
+            reply = event["message"]
+    check(messages and reply is not None, "incomplete_trace")
+    return [*messages, reply]
+
+
 def verify(task, result, recorder):
     check(result["termination_reason"] == "completed", result["termination_reason"])
     events = list(rows(Path(result["trace_path"])))
     actions = [e["tool_call"] for e in events if e["event"] == "action"]
     observations = [e for e in events if e["event"] == "observation"]
     check(actions and len(actions) == len(observations) == result["actions"], "incomplete_actions")
-    # Recover each message once, without concatenating repeated request histories.
-    messages = next(e["messages"] for e in reversed(events) if e["event"] == "model_request")
-    messages.append(next(e["message"] for e in reversed(events) if e["event"] == "model_response"))
-    check(messages[:2] == [{"role": "system", "content": PUBLIC},
-                           {"role": "user", "content": task["query"]}], "unexpected_prompt")
+    messages = trace_messages(events)
+    check(len(messages) >= 3 and public_system_message(messages[0])
+          and messages[1] == {"role": "user", "content": task["query"]}, "unexpected_prompt")
     check(messages[-1] == {"role": "assistant", "content": result["answer"]}, "bad_final")
     seen, commands, outputs = set(), set(), []
     pending = []

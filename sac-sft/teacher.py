@@ -56,7 +56,8 @@ class GuidedModel:
         except Exception as exc:
             match = re.search(r"Model HTTP \d+", str(exc))
             self.error = match.group() if match else type(exc).__name__
-            raise
+            # v5 records exception text. A provider error may echo the private guide.
+            raise RuntimeError(self.error) from None
         if reply.get("reasoning_content"):
             self.private[len(messages)] = reply["reasoning_content"]
         clean = {"role": reply["role"], "content": reply.get("content") or ""}
