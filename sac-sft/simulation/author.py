@@ -24,15 +24,21 @@ as new clues arise. Every URL must appear in a previous search output before
 fetch. Explore only the sources justified by earlier observations.
 1. One or more "search" steps. Use 'from sac_harness.tools import search' and
 search(query) or search.many(queries). Print the relevant result URLs one per
-line, no labels. Search by clues, never by the supplied answer.
+line, no labels. Search by clues in the user question alone. Do not seed search
+terms with candidate names (even first names) or parts of the answer from the
+construction. Use multiple topic searches if more than 10 hits are needed.
 2. One or more "fetch" steps. Use 'from sac_harness.tools import fetch' and
 fetch(url) or fetch.many(urls) for previously printed URLs. Check status. Print
 each URL on its own line followed by a contiguous verbatim passage from its
 content. No decorations, ellipses or labels. If sources are supplied, use ONLY
 those URLs and passages from their texts. The texts may be archived excerpts.
+If multiple excerpts exist for a URL, select just one useful excerpt per URL or
+print each exact excerpt on its own line, with no invented connecting material.
 3. At least one "compute" step. Actually write the constraint checks or data
 processing in Python, using the observations. Print the computed answer in the
-last stdout. Do not hardcode the answer in compute code, even as a check.
+last stdout. Do not hardcode the answer in compute code, even as a check. Never
+paste a name dictionary or candidate table into code. Derive names from search
+titles, fetched text, or URL slugs (replace underscores with spaces).
 "final" is an object with "answer" and "evidence" in the runtime format. Each
 quote must be a contiguous extract of at least 12 characters from the matching
 fetch stdout. Cite all required_urls and the decisive evidence.

@@ -72,9 +72,14 @@ def fetch_passages(stdout, links, sources):
             if current:
                 passage = "\n".join(lines).strip()
                 check(passage, "empty_fetch")
-                if sources:
-                    check(any(passage in text for text in sources[current]), "fetch_not_in_source")
-                yield current, passage
+                if not sources or any(passage in text for text in sources[current]):
+                    yield current, passage
+                else:
+                    # Multiple archived excerpts on one page are not a single quotation.
+                    excerpts = passage.splitlines()
+                    check(all(part in sources[current] for part in excerpts), "fetch_not_in_source")
+                    for part in excerpts:
+                        yield current, part
             current, lines = line and line.strip(), []
         elif line.strip() or current:
             check(current, "fetch_must_start_with_searched_url")
@@ -114,6 +119,15 @@ def render(raw, task, max_steps):
                 text = hint if isinstance(hint, str) else json.dumps(hint, ensure_ascii=False)
                 if len(text) > 12:
                     check(norm(text) not in norm(code + stdout), "private_guide_leak")
+        if kind == "search":
+            # Catch a distinctive answer token hidden in a seeded search (e.g. a surname).
+            candidates = task["construction"].get("candidate_checks", [])
+            for token in re.findall(r"[a-z]{5,}", norm(task["answer"])):
+                if sum(bool(contains(c["candidate_name"], token)) for c in candidates) != 1:
+                    continue
+                if not contains(visible, token):
+                    check(not any(contains(s.value, token) for s in ast.walk(ast.parse(code))
+                              if isinstance(s, ast.Constant) and isinstance(s.value, str)), "answer_seeded_search")
         for answer in answers:
             if contains(code, answer):
                 check(contains(visible, answer) and kind != "compute", "answer_in_code")

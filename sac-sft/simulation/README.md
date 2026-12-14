@@ -31,6 +31,15 @@ python3 -B sac-sft/simulation \
 
 用 `--edges edges.jsonl` 可将含 `edge_id` 的问题与上游有效、已验证的 Heavy Edge 关联。程序读取关系描述、筛选条件、候选逐项检查、计算记录、验证记录、引用和目标实体。这样只需提供题号、问题和边 ID。上游保存的引用可能只是摘录。若另有完整出题日志，请一并放入 `author_trajectory`。只向教师服务发送适合该接口的数据，避免在出题材料中放入密钥。
 
+例如，可直接使用仓库的电站样例。样例以历史引用片段作为教师材料，只用于验证数据接口。
+
+```bash
+python3 -B sac-sft/simulation \
+  --tasks sac-sft/examples/edge-query.jsonl \
+  --edges sac-synthesis/data/seed_phase1/largest_power_plants_v3_edges.jsonl \
+  --out runs/simulation-edge
+```
+
 ## 产物与核验范围
 
 - `simulated.train.jsonl` 保存与提供材料逐字匹配的模拟稿。每行包含 `messages`、`tools` 和独立的 `provenance`，其中 `mode=simulated`、`executed=false`。给训练模板传前两个字段即可。学生看到的用户消息只有问题。

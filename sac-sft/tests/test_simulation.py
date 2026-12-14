@@ -87,6 +87,22 @@ class Simulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fetch_not_in_source"):
             self.render()
 
+    def test_disjoint_source_excerpts(self):
+        self.task["sources"] = [dict(url=self.final["evidence"][0]["url"], text=text)
+                                for text in ["Lime 123 seats", "Sand 102 seats"]]
+        self.assertTrue(self.render()["provenance"]["source_matched"])
+        self.final["evidence"][0]["quote"] = "Lime 123 seats\nSand 102 seats"
+        with self.assertRaisesRegex(ValueError, "quote_not_in_matching_fetch"):
+            self.render()
+
+    def test_reject_seeded_search(self):
+        self.task["construction"] = dict(candidate_checks=[dict(candidate_name="Itaipu Dam"),
+                                                          dict(candidate_name="Hoover Dam")])
+        self.task["answer"] = "Itaipu Dam"
+        self.steps[0]["python"] = self.steps[0]["python"].replace("venue seating", "Itaipu capacity")
+        with self.assertRaisesRegex(ValueError, "answer_seeded_search"):
+            self.render()
+
     def test_reject_wrong_url(self):
         self.final["evidence"][0]["url"] = "https://other.example"
         with self.assertRaisesRegex(ValueError, "quote_not_in_matching_fetch"):
