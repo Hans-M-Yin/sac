@@ -27,7 +27,12 @@ search(query) or search.many(queries). Print the relevant result URLs one per
 line, no labels. Search by clues in the user question alone. Do not seed search
 terms with candidate names (even first names) or parts of the answer from the
 construction. Use multiple topic searches if more than 10 hits are needed.
-2. One or more "fetch" steps. Use 'from sac_harness.tools import fetch' and
+2. One or more "fetch" steps. Use the same generic processing for every page.
+Always iterate over the URLs saved by search. Never branch on a candidate name
+or URL or use page-specific patterns or quotes to find passages. The simulated
+SDK returns the provided source texts as content, one excerpt per line if a page
+has multiple excerpts. Simply save and print each URL and content, preserving all
+lines. Do not remove facts based on the known answer. Use 'from sac_harness.tools import fetch' and
 fetch(url) or fetch.many(urls) for previously printed URLs. Check status. Print
 each URL on its own line followed by a contiguous verbatim passage from its
 content. No decorations, ellipses or labels. If sources are supplied, use ONLY

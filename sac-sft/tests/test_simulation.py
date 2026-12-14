@@ -72,6 +72,14 @@ class Simulation(unittest.TestCase):
                              dict(output=step["stdout"], returncode=0, timed_out=False, truncated=False))
         self.assertEqual(json.loads(m[-1]["content"]), self.final)
 
+    def test_url_parser_but_no_http_client(self):
+        step = self.steps[-1]
+        step["python"] = "from urllib.parse import unquote\n" + step["python"]
+        self.assertTrue(self.render()["provenance"]["source_matched"])
+        step["python"] = "from urllib.request import urlopen\n" + step["python"]
+        with self.assertRaisesRegex(ValueError, "unexpected_import"):
+            self.render()
+
     def test_follow_up_search(self):
         extra = [dict(step, python=step["python"] + "\n# follow-up") for step in self.steps[:2]]
         self.steps[2:2] = extra
@@ -93,6 +101,12 @@ class Simulation(unittest.TestCase):
         self.assertTrue(self.render()["provenance"]["source_matched"])
         self.final["evidence"][0]["quote"] = "Lime 123 seats\nSand 102 seats"
         with self.assertRaisesRegex(ValueError, "quote_not_in_matching_fetch"):
+            self.render()
+
+    def test_reject_answer_specific_extraction(self):
+        self.task["answer"] = "Itaipu Dam"
+        self.steps[1]["python"] += "\nif d['final_url'].endswith('/Itaipu_Dam'): print('special')"
+        with self.assertRaisesRegex(ValueError, "answer_specific_branch"):
             self.render()
 
     def test_reject_seeded_search(self):

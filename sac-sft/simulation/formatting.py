@@ -26,7 +26,7 @@ def contains(text, value):
     return re.search(r"(?<![a-z0-9])" + re.escape(norm(value)) + r"(?![a-z0-9])", norm(text))
 
 
-def code_check(code, kind):
+def code_check(code, kind, answers):
     check("PY" not in code.splitlines() and "\0" not in code, "invalid_heredoc")
     try:
         tree = ast.parse(code)
@@ -34,8 +34,15 @@ def code_check(code, kind):
         raise ValueError("invalid_python") from None
     imports, calls = set(), set()
     permitted = {"json", "re", "collections", "itertools", "statistics", "math", "datetime",
-                 "pathlib", "csv", "io", "decimal", "operator", "functools", "string", "unicodedata"}
+                 "pathlib", "urllib.parse", "csv", "io", "decimal", "operator", "functools", "string", "unicodedata"}
     for node in ast.walk(tree):
+        if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Compare, ast.comprehension)):
+            tests = node.ifs if isinstance(node, ast.comprehension) else [getattr(node, "test", node)]
+            for test in tests:
+                for part in ast.walk(test):
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        literal = part.value.replace("_", " ").replace("%20", " ")
+                        check(not any(contains(literal, a) for a in answers), "answer_specific_branch")
         if isinstance(node, ast.ImportFrom) and node.module == "sac_harness.tools":
             check(not node.level and all(n.name in {"search", "fetch"} and not n.asname
                                          for n in node.names), "unexpected_sdk_import")
@@ -110,7 +117,7 @@ def render(raw, task, max_steps):
         check(kind != "compute" or fetched, "compute_before_fetch")
         check(code not in commands, "duplicate_command")
         commands.add(code)
-        code_check(code, kind)
+        code_check(code, kind, answers)
         for secret in (MARKER, "author_trajectory", "gold_answer", "candidate_checks",
                        "computation_record", "<think>", "</think>", "reasoning_content"):
             check(secret.casefold() not in (code + stdout).casefold(), "private_field_leak")
