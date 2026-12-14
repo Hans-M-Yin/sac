@@ -285,6 +285,32 @@ class EvidenceVault:
             except Exception:
                 pass  # fall back to direct HTTP fetch
 
+        # Polite MediaWiki API path for Wikipedia article URLs (avoids HTTP 429 on direct HTML scraping)
+        wiki_m = re.match(r"^https?://([a-z\-]+)\.wikipedia\.org/wiki/([^?#]+)", norm_url, flags=re.I)
+        if wiki_m:
+            try:
+                from .wiki_api import MediaWikiClient
+
+                w_lang = wiki_m.group(1).lower()
+                w_title = urllib.parse.unquote(wiki_m.group(2)).replace("_", " ")
+                w_client = MediaWikiClient(lang=w_lang)
+                parsed = w_client.parse_page_html(w_title)
+                w_html = parsed.get("html") if isinstance(parsed, dict) else str(parsed or "")
+                if w_html:
+                    title, text = html_to_clean_text(w_html)
+                    if len(text) > 250_000:
+                        text = text[:250_000] + "\n...[truncated at 250k chars]"
+                    return self.register_text(
+                        kind="webpage",
+                        url=norm_url,
+                        title=title or w_title,
+                        text=text,
+                        status_code=200,
+                        metadata={"backend": "mediawiki_api", "wiki_lang": w_lang},
+                    )
+            except Exception:
+                pass  # fall back to direct HTTP fetch
+
         status, ctype, body = self._http_get(norm_url)
         if "html" in ctype.lower() or "<html" in body[:500].lower():
             title, text = html_to_clean_text(body)

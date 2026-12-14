@@ -472,7 +472,7 @@ def validate_fact_table(
 @dataclass(slots=True)
 class PredicateSpec:
     col_name: str
-    op: str  # "eq" | "gte" | "lte" | "lt" | "gt" | "contains" | "not_contains"
+    op: str  # "eq" | "gte" | "lte" | "lt" | "gt" | "year_lte" | "year_gte" | "contains" | "not_contains"
     target_value: Any
     display_label: str
     match_count: int
@@ -490,6 +490,13 @@ class PredicateSpec:
             present = str(self.target_value).strip().lower() in low_items
             ok = present if self.op == "contains" else (not present)
             return CandidateVerdict.SATISFIED if ok else CandidateVerdict.NOT_SATISFIED
+        if self.op in ("year_lte", "year_gte"):
+            yr = _extract_year_from_date_val(cell.value)
+            if yr is None:
+                return CandidateVerdict.INSUFFICIENT_EVIDENCE
+            tv = float(self.target_value)
+            ok = (yr <= tv) if self.op == "year_lte" else (yr >= tv)
+            return CandidateVerdict.SATISFIED if ok else CandidateVerdict.NOT_SATISFIED
         if cell.numeric_key is None:
             return CandidateVerdict.INSUFFICIENT_EVIDENCE
         tv = float(self.target_value)
@@ -504,6 +511,23 @@ class PredicateSpec:
         else:
             return CandidateVerdict.INSUFFICIENT_EVIDENCE
         return CandidateVerdict.SATISFIED if ok else CandidateVerdict.NOT_SATISFIED
+
+
+def _coarsen_quantity(val: float) -> float:
+    """Round a numeric threshold to a clean 1-2 significant-digit boundary (anti-fingerprinting)."""
+    if val == 0:
+        return 0.0
+    sign = -1.0 if val < 0 else 1.0
+    av = abs(val)
+    exp = math.floor(math.log10(av))
+    step = 10.0 ** max(0, exp - 1)
+    if step >= 10:
+        # Snap to clean multiples of 5 * step (e.g. 50, 100, 500, 1000, 5000, 10000)
+        nice_step = 5.0 * step if av / step >= 20 else step
+        return sign * round(av / nice_step) * nice_step
+    if av >= 10:
+        return sign * round(av / 5.0) * 5.0
+    return sign * round(av)
 
 
 @dataclass(slots=True)
@@ -602,28 +626,60 @@ def _build_low_salience_predicates(
                             match_count=cnt,
                         )
                     )
-        elif col.col_type in ("quantity", "ordinal_id", "date"):
+        elif col.col_type == "date":
+            # Anti-fingerprinting: ONLY use coarse 5-year boundaries (e.g. 1965, 1970, 1995), NEVER exact YYYY-MM-DD!
+            years = sorted(
+                {
+                    int(_extract_year_from_date_val(c.value))
+                    for c in known_cells
+                    if _extract_year_from_date_val(c.value) is not None
+                }
+            )
+            if len(years) < 4:
+                continue
+            raw_qs = [years[len(years) // 3], years[len(years) // 2], years[(2 * len(years)) // 3]]
+            coarse_years: list[int] = []
+            for y in raw_qs:
+                cy = int(round(y / 5.0) * 5)
+                if cy not in coarse_years:
+                    coarse_years.append(cy)
+            for cy in coarse_years:
+                for op, sym in (("year_lte", "<="), ("year_gte", ">=")):
+                    cnt = 0
+                    for eid in table.entity_ids:
+                        yr = _extract_year_from_date_val(table.cells[eid][col.name].value)
+                        if yr is None:
+                            continue
+                        if (yr <= cy) if op == "year_lte" else (yr >= cy):
+                            cnt += 1
+                    if min_matches <= cnt <= max_matches:
+                        preds.append(
+                            PredicateSpec(
+                                col_name=col.name,
+                                op=op,
+                                target_value=cy,
+                                display_label=f"{col.name} {sym} {cy}",
+                                match_count=cnt,
+                            )
+                        )
+        elif col.col_type == "quantity":
+            # Anti-fingerprinting: NEVER emit ordinal_id thresholds (e.g. bank_code >= 16600)
+            # and coarsen quantity thresholds to clean 1-2 sig-digit round numbers!
             nums = sorted({c.numeric_key for c in known_cells if c.numeric_key is not None})
             if len(nums) < 4:
                 continue
-            # Use clean quartile / median thresholds so predicates are natural & low-salience
             quantiles = [
                 nums[len(nums) // 3],
                 nums[len(nums) // 2],
                 nums[(2 * len(nums)) // 3],
             ]
             seen_thr: set[float] = set()
-            for thr in quantiles:
+            for raw_thr in quantiles:
+                thr = _coarsen_quantity(raw_thr)
                 if thr in seen_thr:
                     continue
                 seen_thr.add(thr)
-                # Format display value cleanly (ISO date if ordinal day > 100000, else clean number)
-                if col.col_type == "date" and thr > 100000:
-                    disp_thr = dt.date.fromordinal(int(thr)).isoformat()
-                elif float(thr).is_integer():
-                    disp_thr = str(int(thr))
-                else:
-                    disp_thr = f"{thr:.2f}"
+                disp_thr = str(int(thr)) if float(thr).is_integer() else f"{thr:.2f}"
                 for op, sym in (("lte", "<="), ("gte", ">=")):
                     cnt = sum(
                         1
@@ -1191,6 +1247,313 @@ def _discover_order_and_wrapped_specs(
     return results
 
 
+def _discover_non_ranking_structural_specs(
+    table: ValidatedFactTable,
+    predicates: list[PredicateSpec],
+) -> list[HeavyEdgeCandidateSpec]:
+    """Discover 4 non-ranking, zero-fingerprint, purely relational/set primitives:
+
+    1. `singleton_category_outlier`: unique member whose category value occurs only once (count==1).
+    2. `multivalue_set_property`: unique member with >1 items in a `string_list` column (e.g. transboundary).
+    3. `dominant_group_intersection`: within the strictly largest group of a column (group name hidden!),
+       the unique member satisfying a second low-salience non-numeric predicate.
+    4. `cross_source_discrepancy`: unique member absent from a closed external registry (`False`) OR
+       unique member with differing categorical values across entity_archive vs external_registry.
+    """
+    results: list[HeavyEdgeCandidateSpec] = []
+    n = len(table.entity_ids)
+    if n < 5:
+        return results
+
+    # 1. Singleton Category Outlier (hides the outlier category name completely!)
+    for col in table.columns:
+        if col.is_unique_identifier or col.col_type not in ("categorical", "boolean"):
+            continue
+        if table.column_coverage(col.name) < 1.0:
+            continue
+        groups: dict[str, list[str]] = {}
+        for eid in table.entity_ids:
+            k = str(table.cells[eid][col.name].value).strip().lower()
+            groups.setdefault(k, []).append(eid)
+        singletons = [eids[0] for eids in groups.values() if len(eids) == 1]
+        max_group_sz = max(len(eids) for eids in groups.values())
+        # Must have EXACTLY ONE singleton outlier, and at least one main cluster of size >= 3
+        if len(singletons) == 1 and max_group_sz >= 3 and len(groups) >= 2:
+            target_eid = singletons[0]
+            # Special case: closed external registry boolean absence -> tag as cross_source_discrepancy!
+            is_reg_absence = (
+                col.col_type == "boolean"
+                and col.source_scope == "external_registry"
+                and table.cells[target_eid][col.name].value is False
+            )
+            fam = "cross_source_discrepancy" if is_reg_absence else "singleton_category_outlier"
+            arch = (
+                RelationArchetype.CROSS_SOURCE_ALIGNMENT
+                if is_reg_absence or col.source_scope == "external_registry"
+                else RelationArchetype.CANDIDATE_FUNNEL
+            )
+            checks: list[CandidateCheck] = []
+            for eid in table.entity_ids:
+                c = table.cells[eid][col.name]
+                gsize = len(groups[str(c.value).strip().lower()])
+                checks.append(
+                    CandidateCheck(
+                        candidate_name=table.entity_names[eid],
+                        candidate_id=eid,
+                        verdict=CandidateVerdict.SATISFIED if eid == target_eid else CandidateVerdict.NOT_SATISFIED,
+                        extracted_value={col.name: c.value, "group_size": gsize},
+                        raw_quote=c.verbatim_quote,
+                        source_url=c.resolved_url,
+                        note=("Unique singleton value in set." if eid == target_eid else f"Shared by {gsize} members."),
+                    )
+                )
+            src_kinds = _collect_source_kinds(table, table.entity_ids, [col.name])
+            results.append(
+                HeavyEdgeCandidateSpec(
+                    operator_family=fam,
+                    archetype=arch,
+                    wrapped=False,
+                    dst_entity_id=target_eid,
+                    dst_entity_name=table.entity_names[target_eid],
+                    columns_used=[col.name],
+                    source_kinds_used=src_kinds,
+                    scope_and_criteria={
+                        "operator": "closed_registry_unique_absence" if is_reg_absence else "singleton_category_outlier",
+                        "wrapped": False,
+                        "is_numeric_edge": False,
+                        "target_column": col.name,
+                    },
+                    candidate_checks=checks,
+                    computation_record={
+                        "type": fam,
+                        "group_counts": {k: len(v) for k, v in sorted(groups.items(), key=lambda kv: -len(kv[1]))},
+                        "target_value": table.cells[target_eid][col.name].value,
+                    },
+                    quality_score=round(2.85 if is_reg_absence else 2.75, 3),
+                    machine_summary=f"{fam}({col.name}) -> {table.entity_names[target_eid]} (unique={table.cells[target_eid][col.name].value})",
+                    is_numeric_edge=False,
+                )
+            )
+
+    # 2. Multi-Value Set Cardinality (`string_list` with unique len > 1, e.g., transboundary entity!)
+    for col in table.columns:
+        if col.is_unique_identifier or col.col_type != "string_list":
+            continue
+        if table.column_coverage(col.name) < 1.0:
+            continue
+        multi_eids = [
+            eid for eid in table.entity_ids
+            if isinstance(table.cells[eid][col.name].value, list) and len(table.cells[eid][col.name].value) > 1
+        ]
+        if len(multi_eids) == 1:
+            target_eid = multi_eids[0]
+            checks = []
+            for eid in table.entity_ids:
+                c = table.cells[eid][col.name]
+                cnt = len(c.value) if isinstance(c.value, list) else 0
+                checks.append(
+                    CandidateCheck(
+                        candidate_name=table.entity_names[eid],
+                        candidate_id=eid,
+                        verdict=CandidateVerdict.SATISFIED if eid == target_eid else CandidateVerdict.NOT_SATISFIED,
+                        extracted_value={col.name: c.value, "item_count": cnt},
+                        raw_quote=c.verbatim_quote,
+                        source_url=c.resolved_url,
+                        note=("Unique multi-valued member (count > 1)." if eid == target_eid else f"Single value (count={cnt})."),
+                    )
+                )
+            src_kinds = _collect_source_kinds(table, table.entity_ids, [col.name])
+            results.append(
+                HeavyEdgeCandidateSpec(
+                    operator_family="multivalue_set_property",
+                    archetype=RelationArchetype.CANDIDATE_FUNNEL,
+                    wrapped=False,
+                    dst_entity_id=target_eid,
+                    dst_entity_name=table.entity_names[target_eid],
+                    columns_used=[col.name],
+                    source_kinds_used=src_kinds,
+                    scope_and_criteria={
+                        "operator": "unique_multi_valued",
+                        "wrapped": False,
+                        "is_numeric_edge": False,
+                        "target_column": col.name,
+                    },
+                    candidate_checks=checks,
+                    computation_record={
+                        "type": "multivalue_cardinality_gt_1",
+                        "total_candidates": n,
+                        "target_items": table.cells[target_eid][col.name].value,
+                    },
+                    quality_score=2.8,
+                    machine_summary=f"unique_multi_valued({col.name}) -> {table.entity_names[target_eid]} ({table.cells[target_eid][col.name].value})",
+                    is_numeric_edge=False,
+                )
+            )
+
+    # 3. Dominant-Group Intersection (hides the dominant group name via argmax Counter!)
+    non_num_preds = [
+        p for p in predicates
+        if any(c.name == p.col_name and c.col_type in ("categorical", "boolean", "string_list") for c in table.columns)
+    ]
+    for col in table.columns:
+        if col.is_unique_identifier or col.col_type not in ("categorical", "string_list"):
+            continue
+        if table.column_coverage(col.name) < 1.0:
+            continue
+        val_to_eids: dict[str, set[str]] = {}
+        for eid in table.entity_ids:
+            v = table.cells[eid][col.name].value
+            items = v if isinstance(v, list) else [v]
+            for it in items:
+                k = str(it).strip().lower()
+                if k:
+                    val_to_eids.setdefault(k, set()).add(eid)
+        ranked_groups = sorted(val_to_eids.items(), key=lambda kv: -len(kv[1]))
+        if len(ranked_groups) < 2:
+            continue
+        dom_key, dom_eids = ranked_groups[0]
+        second_cnt = len(ranked_groups[1][1])
+        # Dominant group must be strictly largest and have >= 3 members (and not the entire set!)
+        if len(dom_eids) < 3 or len(dom_eids) <= second_cnt or len(dom_eids) >= n - 1:
+            continue
+
+        for p in non_num_preds:
+            if p.col_name == col.name:
+                continue
+            sat_eids: list[str] = []
+            ambig = False
+            checks = []
+            for eid in table.entity_ids:
+                c_dom = table.cells[eid][col.name]
+                if eid not in dom_eids:
+                    checks.append(
+                        CandidateCheck(
+                            candidate_name=table.entity_names[eid],
+                            candidate_id=eid,
+                            verdict=CandidateVerdict.NOT_SATISFIED,
+                            extracted_value={col.name: c_dom.value},
+                            raw_quote=c_dom.verbatim_quote,
+                            source_url=c_dom.resolved_url,
+                            note=f"Not in dominant {col.name} group.",
+                        )
+                    )
+                    continue
+                v_p = p.evaluate(table.cells[eid][p.col_name])
+                if v_p == CandidateVerdict.INSUFFICIENT_EVIDENCE:
+                    ambig = True
+                    break
+                c_p = table.cells[eid][p.col_name]
+                if v_p == CandidateVerdict.SATISFIED:
+                    sat_eids.append(eid)
+                checks.append(
+                    CandidateCheck(
+                        candidate_name=table.entity_names[eid],
+                        candidate_id=eid,
+                        verdict=v_p,
+                        extracted_value={col.name: c_dom.value, p.col_name: c_p.value},
+                        raw_quote=c_p.verbatim_quote,
+                        source_url=c_p.resolved_url,
+                        note=("Matches dominant group and secondary condition." if v_p == CandidateVerdict.SATISFIED else f"In dominant group; falsified by {p.display_label}"),
+                    )
+                )
+            if ambig or len(sat_eids) != 1:
+                continue
+            target_eid = sat_eids[0]
+            cols_used = [col.name, p.col_name]
+            src_kinds = _collect_source_kinds(table, table.entity_ids, cols_used)
+            arch = _infer_archetype(RelationArchetype.CANDIDATE_FUNNEL, table, cols_used, src_kinds)
+            results.append(
+                HeavyEdgeCandidateSpec(
+                    operator_family="dominant_group_intersection",
+                    archetype=arch,
+                    wrapped=False,
+                    dst_entity_id=target_eid,
+                    dst_entity_name=table.entity_names[target_eid],
+                    columns_used=cols_used,
+                    source_kinds_used=src_kinds,
+                    scope_and_criteria={
+                        "operator": "dominant_group_intersection",
+                        "wrapped": False,
+                        "is_numeric_edge": False,
+                        "group_column": col.name,
+                        "secondary_predicate": asdict(p),
+                    },
+                    candidate_checks=checks,
+                    computation_record={
+                        "type": "dominant_group_intersection",
+                        "dominant_group_hidden": dom_key,
+                        "dominant_group_size": len(dom_eids),
+                        "runner_up_group_size": second_cnt,
+                        "secondary_condition": p.display_label,
+                    },
+                    quality_score=2.9,
+                    machine_summary=f"dominant_group({col.name}={dom_key}, n={len(dom_eids)}) AND {p.display_label} -> {table.entity_names[target_eid]}",
+                    is_numeric_edge=False,
+                )
+            )
+
+    # 4. Cross-Source Categorical Mismatch (two categorical columns from different source_scopes)
+    cat_cols = [c for c in table.columns if c.col_type == "categorical" and not c.is_unique_identifier and table.column_coverage(c.name) == 1.0]
+    for c1, c2 in itertools.combinations(cat_cols, 2):
+        if c1.source_scope == c2.source_scope:
+            continue
+        matches = 0
+        mismatches: list[str] = []
+        for eid in table.entity_ids:
+            v1 = str(table.cells[eid][c1.name].value).strip().lower()
+            v2 = str(table.cells[eid][c2.name].value).strip().lower()
+            if v1 == v2:
+                matches += 1
+            else:
+                mismatches.append(eid)
+        if matches >= 3 and len(mismatches) == 1:
+            target_eid = mismatches[0]
+            checks = []
+            for eid in table.entity_ids:
+                cell1, cell2 = table.cells[eid][c1.name], table.cells[eid][c2.name]
+                checks.append(
+                    CandidateCheck(
+                        candidate_name=table.entity_names[eid],
+                        candidate_id=eid,
+                        verdict=CandidateVerdict.SATISFIED if eid == target_eid else CandidateVerdict.NOT_SATISFIED,
+                        extracted_value={c1.name: cell1.value, c2.name: cell2.value},
+                        raw_quote=cell2.verbatim_quote,
+                        source_url=cell2.resolved_url,
+                        note=("Values differ across sources." if eid == target_eid else "Consistent across both sources."),
+                    )
+                )
+            cols_used = [c1.name, c2.name]
+            src_kinds = _collect_source_kinds(table, table.entity_ids, cols_used)
+            results.append(
+                HeavyEdgeCandidateSpec(
+                    operator_family="cross_source_discrepancy",
+                    archetype=RelationArchetype.CROSS_SOURCE_ALIGNMENT,
+                    wrapped=False,
+                    dst_entity_id=target_eid,
+                    dst_entity_name=table.entity_names[target_eid],
+                    columns_used=cols_used,
+                    source_kinds_used=src_kinds,
+                    scope_and_criteria={
+                        "operator": "cross_source_field_mismatch",
+                        "wrapped": False,
+                        "is_numeric_edge": False,
+                        "col_a": c1.name,
+                        "col_b": c2.name,
+                    },
+                    candidate_checks=checks,
+                    computation_record={
+                        "type": "cross_source_field_mismatch",
+                        "consistent_count": matches,
+                        "target_values": [table.cells[target_eid][c1.name].value, table.cells[target_eid][c2.name].value],
+                    },
+                    quality_score=2.95,
+                    machine_summary=f"cross_source_mismatch({c1.name} != {c2.name}) -> {table.entity_names[target_eid]}",
+                    is_numeric_edge=False,
+                )
+            )
+    return results
+
+
 def discover_heavy_edge_specs(
     table: ValidatedFactTable,
     *,
@@ -1199,9 +1562,10 @@ def discover_heavy_edge_specs(
     max_wrapped: int = 2,
     min_predicate_matches: int = 3,
 ) -> list[HeavyEdgeCandidateSpec]:
-    """Select a diverse, balanced mix of unwrapped and optional wrapped Heavy-Edge specs."""
+    """Select a genuinely diverse, non-mode-collapsed mix of Heavy-Edge specs."""
     preds = _build_low_salience_predicates(table, min_matches=min_predicate_matches)
     all_specs: list[HeavyEdgeCandidateSpec] = []
+    all_specs.extend(_discover_non_ranking_structural_specs(table, preds))
     all_specs.extend(_discover_candidate_funnels(table, preds))
     all_specs.extend(
         _discover_order_and_wrapped_specs(
@@ -1221,16 +1585,26 @@ def discover_heavy_edge_specs(
     used_target_families: set[tuple[str, str]] = set()
     used_families: set[str] = set()
     wrapped_count = 0
+    family_counts: dict[str, int] = {}
 
-    def _try_pick(pool: list[HeavyEdgeCandidateSpec], *, require_new_target: bool, require_new_family: bool) -> None:
+    def _try_pick(
+        pool: list[HeavyEdgeCandidateSpec],
+        *,
+        require_new_target: bool,
+        require_new_family: bool,
+        max_per_family: int = 1,
+        cap_total: int | None = None,
+    ) -> None:
         nonlocal wrapped_count
+        limit = min(max_candidates, cap_total) if cap_total is not None else max_candidates
         for spec in pool:
-            if len(selected) >= max_candidates:
+            if len(selected) >= limit:
                 break
             if spec in selected:
                 continue
-            # Never emit two edges of the same operator family pointing to the exact same entity!
             if (spec.dst_entity_id, spec.operator_family) in used_target_families:
+                continue
+            if family_counts.get(spec.operator_family, 0) >= max_per_family:
                 continue
             if spec.wrapped and wrapped_count >= max_wrapped:
                 continue
@@ -1242,6 +1616,7 @@ def discover_heavy_edge_specs(
             used_targets.add(spec.dst_entity_id)
             used_target_families.add((spec.dst_entity_id, spec.operator_family))
             used_families.add(spec.operator_family)
+            family_counts[spec.operator_family] = family_counts.get(spec.operator_family, 0) + 1
             if spec.wrapped:
                 wrapped_count += 1
 
@@ -1249,25 +1624,18 @@ def discover_heavy_edge_specs(
     unwrapped_numeric_pool = [s for s in all_specs if s.is_numeric_edge and not s.wrapped]
     wrapped_pool = [s for s in all_specs if s.wrapped]
 
-    # Pass 1: Reserve up to half of slots (at least 1 when available) for PURE NON-NUMERIC edges!
+    # Pass 1: Reserve up to half of slots for DIVERSE PURE NON-NUMERIC edges (distinct families & targets!)
     non_num_cap = max(1, max_candidates // 2)
-    for spec in non_numeric_pool:
-        if len(selected) >= non_num_cap or len(selected) >= max_candidates:
-            break
-        if spec.dst_entity_id in used_targets:
-            continue
-        selected.append(spec)
-        used_targets.add(spec.dst_entity_id)
-        used_target_families.add((spec.dst_entity_id, spec.operator_family))
-        used_families.add(spec.operator_family)
-
-    # Pass 2: Guarantee unwrapped numeric core representation
-    _try_pick(unwrapped_numeric_pool, require_new_target=True, require_new_family=True)
-    # Pass 3: Add optional wrapped candidates for diversity (capped by max_wrapped)
+    _try_pick(non_numeric_pool, require_new_target=True, require_new_family=True, max_per_family=1, cap_total=non_num_cap)
+    # Pass 2: Pick at most 1 unwrapped numeric/order-stat edge (so ranking NEVER dominates!)
+    _try_pick(unwrapped_numeric_pool, require_new_target=True, require_new_family=True, max_per_family=1)
+    # Pass 3: Pick at most 1 optional wrapped edge of a distinct family
     if enable_computational_wrapping:
-        _try_pick(wrapped_pool, require_new_target=True, require_new_family=True)
-    # Pass 4: Fill remaining slots preferring distinct targets, then remaining high-scoring specs
-    _try_pick(all_specs, require_new_target=True, require_new_family=False)
-    _try_pick(all_specs, require_new_target=False, require_new_family=False)
+        _try_pick(wrapped_pool, require_new_target=True, require_new_family=True, max_per_family=1)
+    # Pass 4: Fill remaining slots preferring distinct families & distinct targets
+    _try_pick(all_specs, require_new_target=True, require_new_family=True, max_per_family=1)
+    fill_cap = max(2, max_candidates // 2)
+    _try_pick(all_specs, require_new_target=True, require_new_family=False, max_per_family=fill_cap)
+    _try_pick(all_specs, require_new_target=False, require_new_family=False, max_per_family=fill_cap)
 
     return selected

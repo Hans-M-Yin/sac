@@ -191,12 +191,16 @@ def test_v2_guards_ordinal_id_collinearity_and_date_delta() -> None:
         # MUST include BOTH pure non-numeric edges AND numeric edges!
         assert any(not s.is_numeric_edge for s in specs), "Expected pure non-numeric edges!"
         assert any(s.is_numeric_edge for s in specs), "Expected numeric edges!"
-        # Closed-registry absence verified deterministically for DeltaBank!
+        # Closed-registry absence verified deterministically for DeltaBank -> should yield cross_source_discrepancy!
         delta_id = next(e.node_id for e in ents if e.title == "DeltaBank")
         assert vt.cells[delta_id]["in_current_registry"].status == "known"
         assert vt.cells[delta_id]["in_current_registry"].value is False
-        # Clean integer year formatting (never '.0' on years!)
+        assert any(s.operator_family == "cross_source_discrepancy" and s.dst_entity_name == "DeltaBank" for s in specs)
+        # Strict bidirectional anonymity & no fingerprint check!
         for edge in heavy_edges:
+            assert "synthetic commercial banks" not in edge.relation.lower()
+            assert "central registry" not in edge.relation.lower()
+            assert "this set" in edge.relation.lower()
             assert ".0," not in edge.relation and ".0 " not in edge.relation
 
         # Verify ordinal_id (`license_number`) is NEVER used in wrapped arithmetic operators!
@@ -238,4 +242,3 @@ def test_v2_guards_ordinal_id_collinearity_and_date_delta() -> None:
 if __name__ == "__main__":
     test_v2_guards_ordinal_id_collinearity_and_date_delta()
     print("test_edges_and_heavy_discovery v2 offline tests passed")
-

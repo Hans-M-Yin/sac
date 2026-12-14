@@ -262,12 +262,17 @@ Return ONLY valid JSON matching `--output-schema`.
 
 
 def _clean_display_name(col_name: str, display_name: str, source_scope: str = "", source_name: str = "") -> str:
+    """Return a clean, source-anonymized column label safe for start/end-anonymous Edge.relation.
+
+    Note: Specific external institution/country names in `source_name` (e.g. 'Central Bank of Armenia')
+    are stored in `evidence_refs` / `scope_and_criteria`, NEVER leaked into `Edge.relation`.
+    """
     raw = (display_name or "").strip().rstrip(".")
     base = raw if raw else col_name.replace("_", " ").strip()
-    if source_scope == "external_registry" and source_name:
-        sn = source_name.strip().rstrip(".")
-        if sn and sn.lower() not in base.lower() and "wikipedia" not in sn.lower():
-            return f"{base} (per {sn})"
+    if source_scope == "external_registry":
+        low = base.lower()
+        if "official" not in low and "registry" not in low and "regulatory" not in low:
+            return f"official {base}"
     return base
 
 
@@ -292,14 +297,38 @@ def _format_value_for_nl(val: Any, col_type: str, unit: str = "") -> str:
     return s
 
 
-def _check_zero_entity_leakage(text: str, entity_names: list[str]) -> list[str]:
-    """Return any set member names accidentally appearing in a relation description.
-
-    Checks full entity names AND set-unique distinctive tokens (tokens appearing in only
-    one member of the set, avoiding false positives on shared domain nouns like 'station'/'dam'/'bank').
-    """
+def _check_bidirectional_leakage(
+    text: str,
+    entity_names: list[str],
+    *,
+    category_title: str = "",
+    natural_set_phrase: str = "",
+) -> list[str]:
+    """Verify an Edge.relation leaks NEITHER the start CategoryNode NOR any target/member entity
+    NOR exact search-fingerprint dates/codes!"""
     low = text.lower()
-    # Count how many entities share each token (domain-agnostic IDF filter)
+    leaked: list[str] = []
+
+    # 1. Exact fingerprint check: forbid YYYY-MM-DD full dates and unrounded >=4-digit non-year numbers
+    for m in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", text):
+        leaked.append(f"exact_date_fingerprint:{m}")
+    for m in re.findall(r"\b\d{4,}\b", text.replace(",", "")):
+        num = int(m)
+        is_clean_year = 1800 <= num <= 2100 and (num % 5 == 0)
+        is_round_qty = len(str(num).rstrip("0")) <= 2
+        if not is_clean_year and not is_round_qty:
+            leaked.append(f"exact_number_fingerprint:{m}")
+
+    # 1b. Meta-corpus / artifact wording check: relations must describe real-world facts, not Wikipedia infoboxes/archives
+    meta_artifact_terms = (
+        "infobox", "infoboxes", "wikipedia", "encyclopedia", "encyclopaedia",
+        "wiki page", "wiki article", "archived document", "local archive", "corpus",
+    )
+    for term in meta_artifact_terms:
+        if re.search(rf"\b{re.escape(term)}\b", low):
+            leaked.append(f"meta_artifact_wording:{term}")
+
+    # 2. End-node / set-member leakage (full names + set-unique IDF tokens)
     tok_df: dict[str, int] = {}
     cleaned_names: list[tuple[str, str, list[str]]] = []
     for name in entity_names:
@@ -314,31 +343,50 @@ def _check_zero_entity_leakage(text: str, entity_names: list[str]) -> list[str]:
         "power", "station", "plant", "river", "national", "state", "central",
         "commercial", "international", "hydroelectric", "generation", "record",
         "first", "second", "third", "country", "continent", "region", "annual",
+        "members", "member", "group", "official", "registry", "current", "within",
+        "among", "between", "unique", "different", "historical", "records", "banks",
     }
 
-    leaked: list[str] = []
     for name, clean, toks in cleaned_names:
         if len(clean) < 4:
             continue
         if re.search(rf"\b{re.escape(clean.lower())}\b", low):
-            leaked.append(name)
+            leaked.append(f"member:{name}")
             continue
         for tl in toks:
             if tok_df.get(tl, 0) == 1 and tl not in generic_stop:
                 if re.search(rf"\b{re.escape(tl)}\b", low):
-                    leaked.append(f"{name} (token:{tl})")
+                    leaked.append(f"member:{name} (token:{tl})")
                     break
+
+    # 3. Start-node (CategoryNode) leakage: block explicit category phrase & proper-noun anchor tokens
+    for src_text in (category_title, natural_set_phrase):
+        clean_src = _clean_natural_set_phrase(src_text) if src_text else ""
+        if len(clean_src) >= 8 and clean_src.lower() in low:
+            leaked.append(f"start_category_phrase:{clean_src}")
+        # Extract capitalized proper nouns (e.g. Armenia, Algeria, Nescopeck, Cumbria, Cannes, Mexico) from category title
+        for tok in re.findall(r"\b[A-Z][a-z]{3,}\b", src_text or ""):
+            tl = tok.lower()
+            if tl not in generic_stop and tl not in {
+                "list", "timeline", "category", "largest", "banks", "parks", "national",
+                "world", "power", "stations", "plants", "commercial", "synthetic",
+                "film", "films", "movie", "movies", "festival", "competition", "awards",
+                "award", "squad", "squads", "international", "annual", "edition",
+                "series", "league", "player", "players", "game", "games", "music",
+            }:
+                if re.search(rf"\b{re.escape(tl)}\b", low):
+                    leaked.append(f"start_category_token:{tok}")
+
     return leaked
 
 
 def _clean_natural_set_phrase(category_title: str, natural_set_phrase: str = "") -> str:
-    """Return a natural plural noun phrase for the set (never raw 'A: B' / 'List of' / 'Timeline of')."""
+    """Return a natural plural noun phrase for the set (stored on CategoryNode/metadata, NOT inside Edge.relation)."""
     cand = (natural_set_phrase or "").strip().rstrip(".")
     if cand and ":" not in cand and not re.match(r"^(list|timeline|category)\b", cand, flags=re.I):
         return cand
     raw = (category_title or "").strip()
     if ":" in raw:
-        # Prefer the more specific side after colon if descriptive, otherwise before colon
         left, right = [p.strip() for p in raw.split(":", 1)]
         raw = right if len(right.split()) >= 3 else left
     raw = re.sub(r"^(?:category\s*:|list of|timeline of(?: the)?)\s+", "", raw, flags=re.I).strip()
@@ -353,13 +401,12 @@ def verbalize_heavy_edge_relation(
     natural_set_phrase: str = "",
     temporal_anchor: str = "",
 ) -> str:
-    """Clean, natural, zero-leakage verbalization of a verified CategoryNode -> EntityNode relation.
+    """Strict endpoint-anonymous, de-fingerprinted verbalization of CategoryNode -> EntityNode.
 
-    Note: `temporal_anchor` is retained in edge metadata/scope_and_criteria for auditing
-    and is NOT injected literally as '(archive snapshot, ...)' into the natural relation prose.
+    Hides BOTH the start CategoryNode (always using 'this set' / 'members of this set') AND
+    the destination EntityNode, and refuses exact search-fingerprint dates/codes.
     """
     col_map = {c.name: c for c in table.columns}
-    set_phrase = _clean_natural_set_phrase(category_title, natural_set_phrase)
 
     def _cname(col_name: str) -> str:
         c = col_map.get(col_name)
@@ -384,6 +431,10 @@ def verbalize_heavy_edge_relation(
             return f"{label} includes {val_str}"
         if op == "not_contains":
             return f"{label} does not include {val_str}"
+        if op == "year_lte":
+            return f"{label} is in or before {int(round(float(tv)))}"
+        if op == "year_gte":
+            return f"{label} is in or after {int(round(float(tv)))}"
         if op == "lte":
             return f"{label} is on or before {val_str}" if ct == "date" else f"{label} is at most {val_str}"
         if op == "gte":
@@ -395,20 +446,43 @@ def verbalize_heavy_edge_relation(
 
     scope_pred = sc.get("scope_predicate")
     if isinstance(scope_pred, dict) and scope_pred.get("col_name"):
-        scope_phrase = f"{set_phrase} whose {_pred_clause(scope_pred)}"
+        scope_phrase = f"members of this set whose {_pred_clause(scope_pred)}"
     elif sc.get("scope") and sc["scope"] != "full_set":
-        scope_phrase = f"{set_phrase} matching {sc['scope']}"
+        scope_phrase = f"members of this set matching {sc['scope']}"
     else:
-        scope_phrase = set_phrase
+        scope_phrase = "members of this set"
 
-    if spec.operator_family == "candidate_funnel":
+    if spec.operator_family == "singleton_category_outlier":
+        tcol = str(sc.get("target_column") or "")
+        label = _cname(tcol)
+        rel_nl = f"Within this set, the unique member whose {label} is not shared by any other member."
+    elif spec.operator_family == "multivalue_set_property":
+        tcol = str(sc.get("target_column") or "")
+        label = _cname(tcol)
+        rel_nl = f"Within this set, the unique member associated with more than one {label}."
+    elif spec.operator_family == "dominant_group_intersection":
+        gcol = str(sc.get("group_column") or "")
+        glabel = _cname(gcol)
+        sec_p = sc.get("secondary_predicate") or {}
+        rel_nl = (
+            f"Within the largest {glabel} group in this set, "
+            f"the unique member whose {_pred_clause(sec_p)}."
+        )
+    elif spec.operator_family == "cross_source_discrepancy":
+        if op == "closed_registry_unique_absence":
+            rel_nl = "Within this set, the unique member not listed in the current official registry."
+        else:
+            la = _cname(str(sc.get("col_a") or ""))
+            lb = _cname(str(sc.get("col_b") or ""))
+            rel_nl = f"Within this set, the unique member whose {la} differs from its {lb}."
+    elif spec.operator_family == "candidate_funnel":
         preds = sc.get("predicates") or []
         clauses = [_pred_clause(p) for p in preds]
         if len(clauses) == 2:
             cond_text = f"{clauses[0]} and {clauses[1]}"
         else:
             cond_text = ", ".join(clauses[:-1]) + f", and {clauses[-1]}" if len(clauses) > 2 else "".join(clauses)
-        rel_nl = f"Among {set_phrase}, the unique one whose {cond_text}."
+        rel_nl = f"Within this set, the unique member whose {cond_text}."
     elif spec.operator_family == "filtered_order_stat":
         tcol = str(sc.get("target_column") or "")
         col = col_map.get(tcol)
@@ -464,9 +538,14 @@ def verbalize_heavy_edge_relation(
     else:
         rel_nl = spec.machine_summary
 
-    leaked = _check_zero_entity_leakage(rel_nl, list(table.entity_names.values()))
+    leaked = _check_bidirectional_leakage(
+        rel_nl,
+        list(table.entity_names.values()),
+        category_title=category_title,
+        natural_set_phrase=natural_set_phrase,
+    )
     if leaked:
-        raise ValueError(f"Entity name leakage detected in relation_nl: {leaked} | text={rel_nl!r}")
+        raise ValueError(f"Bidirectional leakage detected in relation_nl: {leaked} | text={rel_nl!r}")
     return rel_nl
 
 
@@ -790,11 +869,12 @@ class HeavyEdgeDiscoveryRunner:
                     detail=f"1 satisfied, {len(spec.candidate_checks)-1} deterministically falsified, 0 insufficient.",
                 ),
                 VerificationCheck(
-                    name="zero_entity_name_leakage",
+                    name="bidirectional_anonymity_and_no_fingerprint",
                     passed=True,
-                    detail="Verified no set member name leaks into relation_nl.",
+                    detail="Verified relation_nl leaks neither start CategoryNode nor any member entity nor exact date/code fingerprints.",
                 ),
             ]
+            clean_start_phrase = _clean_natural_set_phrase(category.title or category.node_id, natural_set_phrase)
             edge = Edge.create_heavy_relation(
                 category.node_id,
                 spec.dst_entity_id,
@@ -811,13 +891,14 @@ class HeavyEdgeDiscoveryRunner:
                     url=category.source_url,
                     source_id=category.node_id,
                     run_id=run_id,
-                    builder="heavy_edge_discovery_runner_v2",
+                    builder="heavy_edge_discovery_runner_v3",
                 ),
                 metadata={
                     "operator_family": spec.operator_family,
                     "wrapped": spec.wrapped,
                     "is_numeric_edge": spec.is_numeric_edge,
                     "dst_entity_name": spec.dst_entity_name,
+                    "start_set_phrase": clean_start_phrase,
                     "columns_used": spec.columns_used,
                     "source_kinds_used": spec.source_kinds_used,
                     "quality_score": spec.quality_score,

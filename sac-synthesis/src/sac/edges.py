@@ -38,6 +38,7 @@ class EdgeType(str, Enum):
     CONTAINS_MEMBER = "contains_member"
     BACKED_BY_ARTIFACT = "backed_by_artifact"
     RELATED_ENTITY = "related_entity"
+    ENTITY_TO_CATEGORY = "entity_to_category"
     HEAVY_RELATION = "heavy_relation"
 
 
@@ -301,6 +302,7 @@ def allowed_edge_types(src_node_type: str, dst_node_type: str) -> set[EdgeType]:
     """Advisory edge-type mapping for SaC node pairs."""
     mapping: dict[tuple[str, str], set[EdgeType]] = {
         ("category", "entity"): {EdgeType.CONTAINS_MEMBER, EdgeType.HEAVY_RELATION},
+        ("entity", "category"): {EdgeType.ENTITY_TO_CATEGORY},
         ("category", "artifact"): {EdgeType.BACKED_BY_ARTIFACT},
         ("entity", "artifact"): {EdgeType.BACKED_BY_ARTIFACT},
         ("entity", "entity"): {EdgeType.RELATED_ENTITY},

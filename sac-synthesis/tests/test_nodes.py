@@ -259,4 +259,3 @@ if __name__ == "__main__":
     test_wikipedia_html_parser()
     test_offline_materializer_with_mixed_members()
     print("test_nodes offline tests passed")
-

@@ -113,4 +113,3 @@ if __name__ == "__main__":
     test_natural_naming_and_closure_filters()
     test_track_a_blacklist()
     print("html_blocks and set_miner offline tests passed")
-

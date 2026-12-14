@@ -153,4 +153,3 @@ if __name__ == "__main__":
     test_resolver_helpers_and_two_stage_flow()
     test_website_column_penalized()
     print("wiki_resolver offline tests passed")
-
