@@ -352,6 +352,86 @@ class RunnerIntegrationTests(unittest.TestCase):
             s0.server_close()
             s1.server_close()
 
+    def test_react_agent_mode_end_to_end_and_resume_guard(self) -> None:
+        class _ReactScriptedModel:
+            def __init__(self, sample: EvalSample):
+                self.sample = sample
+                self.step = 0
+                self.tools_seen: list[list[dict]] = []
+
+            def query(self, messages, *, tools, timeout_s):
+                self.tools_seen.append(tools)
+                self.step += 1
+                if self.step == 1:
+                    return {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"rc_{self.sample.sample_id}_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "view_image",
+                                    "arguments": json.dumps({"path": "inputs/input_00.png"}),
+                                },
+                            }
+                        ],
+                    }
+                return {"role": "assistant", "content": f"<answer>{self.sample.answer}</answer>"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "react_mini.jsonl"
+            ds.write_text(
+                json.dumps(
+                    {
+                        "sample_id": "r1",
+                        "question": "What is shown?",
+                        "answer": "42",
+                        "images": [{"bytes": f"data:image/png;base64,{_TINY_PNG_B64}"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_dir = root / "react_out"
+            models: list[_ReactScriptedModel] = []
+
+            def factory(sample: EvalSample):
+                m = _ReactScriptedModel(sample)
+                models.append(m)
+                return m
+
+            cfg = EvalConfig(
+                dataset_path=str(ds),
+                output_dir=str(out_dir),
+                agent_mode="react",
+                concurrency=1,
+                model=ModelConfig(model="model-A"),
+                judge=JudgeConfig(mode="exact"),
+            )
+            summary = EvalRunner(cfg, model_factory=factory, progress_callback=lambda _: None).run()
+            self.assertEqual(summary["completed_samples"], 1)
+            self.assertEqual(summary["accuracy"], 1.0)
+            tool_names = [t["function"]["name"] for t in models[0].tools_seen[0]]
+            self.assertEqual(
+                set(tool_names),
+                {"search", "fetch", "search_image", "reverse_image", "view_image", "crop_image"},
+            )
+            rec = json.loads((out_dir / "samples" / "r1" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["agent_mode"], "react")
+
+            # Resume guard must reject mixing agent_mode="sac" into an existing react output_dir.
+            cfg_wrong_mode = EvalConfig(
+                dataset_path=str(ds),
+                output_dir=str(out_dir),
+                agent_mode="sac",
+                resume=True,
+                model=ModelConfig(model="model-A"),
+            )
+            with self.assertRaises(ValueError):
+                EvalRunner(cfg_wrong_mode, model_factory=factory, progress_callback=lambda _: None).run()
+
 
 if __name__ == "__main__":
     unittest.main()

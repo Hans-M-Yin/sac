@@ -2,9 +2,11 @@
 import base64
 import io
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
+from uuid import uuid4
 
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 5_000_000
@@ -193,6 +195,73 @@ def view_image(path: str | Path) -> dict:
             json.dump(record, handle)
         return {"queued": True, **metadata}
     raise ValueError("At most four images may be viewed per shell action")
+
+
+def crop_image(
+    path: str | Path,
+    left: float,
+    top: float,
+    right: float,
+    bottom: float,
+    *,
+    save_path: str | Path | None = None,
+    view: bool = True,
+) -> dict:
+    """Crop a local image using normalized [0.0, 1.0] coordinates and optionally attach it via `view_image`.
+
+    Matches `ReActAgent`'s `crop_image(path, left, top, right, bottom)` coordinate contract.
+    """
+    coords = (left, top, right, bottom)
+    if any(type(v) not in {int, float} or not math.isfinite(v) for v in coords):
+        raise ValueError("Crop coordinates must be finite numbers in [0.0, 1.0]")
+    l, t, r, b = (float(v) for v in coords)
+    if not (0.0 <= l < r <= 1.0 and 0.0 <= t < b <= 1.0):
+        raise ValueError("Coordinates must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1")
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError("crop_image requires pip install 'sac-harness[media]'") from exc
+
+    workspace = Path(os.environ.get("SAC_WORKSPACE", os.getcwd())).resolve()
+    source = Path(path).expanduser()
+    if not source.is_absolute():
+        source = workspace / source
+    source = source.resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"file not found: {path!r}")
+
+    if save_path is not None:
+        dest = Path(save_path).expanduser()
+        if not dest.is_absolute():
+            dest = workspace / dest
+        dest = dest.resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        crops_dir = workspace / "crops"
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        dest = crops_dir / f"crop_{uuid4().hex[:8]}.png"
+
+    with Image.open(source) as img:
+        w, h = img.size
+        x0 = max(0, min(w - 1, int(round(l * w))))
+        y0 = max(0, min(h - 1, int(round(t * h))))
+        x1 = max(x0 + 1, min(w, int(round(r * w))))
+        y1 = max(y0 + 1, min(h, int(round(b * h))))
+        cropped = img.crop((x0, y0, x1, y1))
+        cropped.save(dest, format="PNG")
+        cw, ch = cropped.size
+
+    try:
+        rel_path = str(dest.relative_to(workspace))
+    except ValueError:
+        rel_path = str(dest)
+
+    result = {"status": "ok", "saved_path": rel_path, "path": str(dest), "width": cw, "height": ch, "queued": False}
+    if view:
+        viewed = view_image(dest)
+        result.update(viewed)
+        result["saved_path"] = rel_path
+    return result
 
 
 class ImageObservationChannel:

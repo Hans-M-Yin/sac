@@ -105,8 +105,22 @@ class SandboxConfig:
             "SAC_SANITIZE_SEARCH_QUERY",
             "SAC_SEARCH_FETCH_MULTIPLIER",
             "SAC_SEARCH_BLOCKED_DOMAINS",
+            "SAC_SEARCH_BLOCKED_URL_PATTERNS",
             "SAC_AUTO_SAVE",
+            "SAC_CACHE_FETCH",
             "SAC_MAX_RESOURCE_BYTES",
+            "OSS_RELAY_URL",
+            "OSS_RELAY_TOKEN",
+            "OSS_RELAY_TIMEOUT_S",
+            "OSS_ACCESS_KEY_ID",
+            "OSS_ACCESS_KEY_SECRET",
+            "OSS_ENDPOINT",
+            "OSS_BUCKET_NAME",
+            "OSS_KEY_PREFIX",
+            "OSS_PUBLIC_BASE_URL",
+            "OSS_UPLOAD_MAX_DIM",
+            "OSS_UPLOAD_MODE",
+            "OSS_UPLOAD_USER",
         ]
     )
     unshare_bin: str = "unshare"
@@ -156,6 +170,7 @@ class EvalConfig:
     dataset_path: str
     output_dir: str
     run_id: str = ""
+    agent_mode: str = "sac"  # "sac" | "react"
     concurrency: int = 4
     resume: bool = True
     retry_errors: bool = False
@@ -180,6 +195,8 @@ class EvalConfig:
     judge: JudgeConfig = field(default_factory=JudgeConfig)
 
     def validate(self) -> None:
+        if self.agent_mode not in {"sac", "react"}:
+            raise ValueError(f"Unsupported agent_mode: {self.agent_mode!r}")
         if self.concurrency < 1:
             raise ValueError("concurrency must be >= 1")
         if self.offset < 0:

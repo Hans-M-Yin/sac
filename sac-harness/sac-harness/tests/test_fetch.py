@@ -190,6 +190,23 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(res2['status'], 'ok')
         self.assertEqual(t2.calls[1][2]['headers']['X-API-KEY'], 'relay-key')
 
+    def test_tool_result_str_prints_real_urls_and_full_snippets_without_source_id(self):
+        serper_body = json.dumps({
+            'organic': [
+                {'title': 'Category mistake', 'link': 'https://en.wikipedia.org/wiki/Category_mistake', 'snippet': 'Full lossless snippet here.'},
+            ]
+        }).encode()
+        t = SequenceTransport(Response(serper_body, 'https://google.serper.dev/search', 'application/json'))
+        sdk = self.sdk(t, api_key='test-key')
+        res = sdk.search('category mistake', top_k=3)
+        self.assertIsInstance(res, dict)
+        # Still JSON-serializable and preserves dict contract.
+        self.assertEqual(json.loads(json.dumps(res))['results'][0]['url'], 'https://en.wikipedia.org/wiki/Category_mistake')
+        rendered = str(res)
+        self.assertIn('https://en.wikipedia.org/wiki/Category_mistake', rendered)
+        self.assertIn('Full lossless snippet here.', rendered)
+        self.assertNotIn('src_', rendered)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,7 +23,8 @@ from uuid import uuid4
 
 from .config import load_tool_network_config
 from .archive import SourceArchive
-from .observations import view_image
+from .observations import crop_image, view_image
+from .oss import ImageUploader, OSSConfig
 
 
 class ToolError(Exception):
@@ -196,6 +197,268 @@ def _url_key(url: str) -> str:
     return urlunsplit((parsed.scheme.lower(), host, parsed.path or "/", parsed.query, ""))
 
 
+_STOP_WORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "what", "which", "who", "when", "where",
+    "how", "why", "into", "about", "after", "before", "under", "over", "between",
+})
+
+
+def _extract_outline(content: str, *, max_headings: int = 40) -> list[tuple[int, int, str]]:
+    """Return (line_no, char_offset, heading_text) for Markdown headings."""
+    headings: list[tuple[int, int, str]] = []
+    offset = 0
+    for line_no, line in enumerate(content.splitlines(keepends=True), 1):
+        stripped = line.strip()
+        if re.match(r"^#{1,6}\s+\S", stripped):
+            headings.append((line_no, offset, stripped[:120]))
+            if len(headings) >= max_headings:
+                break
+        offset += len(line)
+    return headings
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _snap_span_to_lines(content: str, start: int, end: int, *, max_pad: int = 200) -> tuple[int, int]:
+    """Expand character span to nearby line boundaries so tables/bullets stay intact."""
+    n = len(content)
+    s = max(0, start)
+    e = min(n, end)
+    nl_before = content.rfind("\n", max(0, s - max_pad), s)
+    if nl_before != -1:
+        s = nl_before + 1
+    elif s <= max_pad:
+        s = 0
+    nl_after = content.find("\n", e, min(n, e + max_pad))
+    if nl_after != -1:
+        e = nl_after
+    elif n - e <= max_pad:
+        e = n
+    return s, e
+
+
+class ToolResult(dict):
+    """Dict subclass with concise `print()` formatting and context-preserving page search."""
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            if "content" in self:
+                return str(self.get("content") or "")[key]
+            if isinstance(self.get("results"), list):
+                return self["results"][key]
+        return super().__getitem__(key)
+
+    @property
+    def text(self) -> str:
+        """Convenience alias for fetched text content (`page.text`)."""
+        return str(self.get("content") or "")
+
+    def outline(self, max_headings: int = 40) -> str:
+        """Return Markdown headings with line numbers and char offsets for a fetched page."""
+        if self.get("status") != "ok":
+            return str(self)
+        content = str(self.get("content") or "")
+        headings = _extract_outline(content, max_headings=max_headings)
+        url = self.get("final_url") or self.get("url") or ""
+        if not headings:
+            return f"[outline] {url} ({len(content)} chars, no Markdown headings)\n{content[:1500]}"
+        lines = [f"[outline] {url} ({len(content)} chars, {len(headings)} heading(s))"]
+        for line_no, offset, text in headings:
+            lines.append(f"  L{line_no} (char {offset}): {text}")
+        return "\n".join(lines)
+
+    def find(self, *queries: str, window: int = 400, max_hits: int = 8) -> str:
+        """Case-insensitive keyword search in fetched `content`, always returning surrounding context."""
+        if self.get("status") != "ok":
+            return str(self)
+        content = str(self.get("content") or "")
+        if not content:
+            return "[empty content]"
+        terms = [q.strip() for q in queries if isinstance(q, str) and q.strip()]
+        if not terms:
+            return "[error] find() requires at least one non-empty query string"
+        window = max(50, int(window))
+        max_hits = max(1, int(max_hits))
+        low = content.lower()
+        raw_spans: list[tuple[int, int]] = []
+        for term in terms:
+            needle = term.lower()
+            pos = 0
+            per_term = 0
+            while per_term < max_hits:
+                idx = low.find(needle, pos)
+                if idx == -1:
+                    break
+                span_start, span_end = _snap_span_to_lines(content, idx - window, idx + len(needle) + window)
+                raw_spans.append((span_start, span_end))
+                pos = max(idx + max(1, len(needle)), span_end)
+                per_term += 1
+
+        fallback_note = ""
+        if not raw_spans:
+            # Token-level fallback when exact phrase misses due to punctuation/spacing differences.
+            tokens = []
+            for term in terms:
+                for tok in re.findall(r"[\w\u4e00-\u9fff]{3,}", term.lower()):
+                    if tok not in _STOP_WORDS and tok not in tokens:
+                        tokens.append(tok)
+            if tokens:
+                lines = content.splitlines(keepends=True)
+                offsets: list[int] = []
+                cur = 0
+                for ln in lines:
+                    offsets.append(cur)
+                    cur += len(ln)
+                scored: list[tuple[int, int]] = []
+                for idx, ln in enumerate(lines):
+                    ll = ln.lower()
+                    score = sum(1 for tok in tokens if tok in ll)
+                    if score > 0:
+                        scored.append((score, idx))
+                scored.sort(key=lambda pair: (-pair[0], pair[1]))
+                for _, line_idx in scored[:max_hits]:
+                    off = offsets[line_idx]
+                    raw_spans.append(_snap_span_to_lines(content, off - window, off + len(lines[line_idx]) + window))
+                if raw_spans:
+                    fallback_note = f" (token fallback for {tokens[:6]})"
+
+        merged = _merge_spans(raw_spans)[:max_hits]
+        if not merged:
+            return f"[no matches for {terms!r} in {len(content)} chars; try broader keywords or page.outline()]"
+        out = [f"[matches: {len(merged)} passage(s) in {len(content)} chars{fallback_note}]"]
+        for idx, (s, e) in enumerate(merged, 1):
+            out.append(f"--- passage {idx} (chars {s}..{e} / {len(content)}) ---\n{content[s:e].strip()}")
+        return "\n\n".join(out)
+
+    def grep(self, pattern: str, *, context_lines: int = 5, max_hits: int = 10) -> str:
+        """Regex line search in fetched `content`, always keeping `±context_lines` around each match."""
+        if self.get("status") != "ok":
+            return str(self)
+        content = str(self.get("content") or "")
+        if not content:
+            return "[empty content]"
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            return f"[error] invalid regex {pattern!r}: {exc}"
+        ctx = max(0, int(context_lines))
+        max_hits = max(1, int(max_hits))
+        lines = content.splitlines()
+        ranges: list[tuple[int, int]] = []
+        for idx, line in enumerate(lines):
+            if regex.search(line):
+                ranges.append((max(0, idx - ctx), min(len(lines) - 1, idx + ctx)))
+                if len(ranges) >= max_hits * 2:
+                    break
+        merged = _merge_spans(ranges)[:max_hits]
+        if not merged:
+            return f"[no grep matches for {pattern!r} in {len(lines)} lines ({len(content)} chars); try page.find(...) or page.outline()]"
+        out = [f"[grep: {len(merged)} block(s) in {len(lines)} lines ({len(content)} chars)]"]
+        for idx, (s, e) in enumerate(merged, 1):
+            block = "\n".join(f"{ln_no + 1}: {lines[ln_no]}" for ln_no in range(s, e + 1))
+            out.append(f"--- block {idx} (lines {s + 1}..{e + 1} / {len(lines)}) ---\n{block}")
+        return "\n\n".join(out)
+
+    def __str__(self) -> str:
+        status = self.get("status")
+        if status != "ok":
+            err = self.get("error")
+            if isinstance(err, dict):
+                return f"[error] {err.get('code', 'error')}: {err.get('message', '')}"
+            return f"[error] {err}"
+        if isinstance(self.get("results"), list):
+            items = self["results"]
+            lines = [f"[ok] {len(items)} result(s)"]
+            for idx, item in enumerate(items, 1):
+                if not isinstance(item, dict):
+                    lines.append(f"{idx}. {item}")
+                    continue
+                title = (item.get("title") or "").strip()
+                if "image_url" in item:
+                    source = (item.get("source") or "").strip()
+                    head = f"{title} ({source})" if source else title
+                    lines.append(f"{idx}. {head}")
+                    if item.get("image_url"):
+                        lines.append(f"   Image: {item['image_url']}")
+                    if item.get("source_page_url"):
+                        lines.append(f"   Page: {item['source_page_url']}")
+                else:
+                    lines.append(f"{idx}. {title}")
+                    if item.get("url"):
+                        lines.append(f"   URL: {item['url']}")
+                    if item.get("snippet"):
+                        lines.append(f"   Snippet: {item['snippet']}")
+            return "\n".join(lines)
+        if "kind" in self:
+            if self.get("kind") == "image":
+                return f"[ok] image downloaded to {self.get('local_path')} (from {self.get('final_url')})"
+            title = (self.get("title") or "").strip()
+            url = self.get("final_url") or self.get("url") or ""
+            content = str(self.get("content") or "")
+            header = f"[ok] {title} | {url} ({len(content)} chars)" if title else f"[ok] {url} ({len(content)} chars)"
+            if len(content) > 4000:
+                preview_len = 3000
+                parts = [f"{header}\n{content[:preview_len]}"]
+                headings = _extract_outline(content, max_headings=15)
+                if headings:
+                    toc = "\n".join(f"  L{ln}: {h}" for ln, _, h in headings)
+                    parts.append(f"[Headings outline]\n{toc}")
+                parts.append(
+                    f"... [truncated: showing {preview_len} / {len(content)} chars. "
+                    f"Use page.find('keyword') or page.grep(r'pattern') to read matching sections with full context]"
+                )
+                return "\n\n".join(parts)
+            return f"{header}\n{content}"
+        return dict.__str__(self)
+
+
+class BatchResult(list):
+    """List subclass that formats `.many(...)` batches cleanly and supports batch `.find()`/`.grep()`."""
+
+    def find(self, *queries: str, window: int = 400, max_hits: int = 4) -> str:
+        blocks = []
+        for item in self:
+            tr = item if isinstance(item, ToolResult) else (ToolResult(item) if isinstance(item, dict) else None)
+            if tr is None:
+                continue
+            label = tr.get("input") or tr.get("url") or "item"
+            blocks.append(f"=== {label} ===\n{tr.find(*queries, window=window, max_hits=max_hits)}")
+        return "\n\n".join(blocks)
+
+    def grep(self, pattern: str, *, context_lines: int = 5, max_hits: int = 5) -> str:
+        blocks = []
+        for item in self:
+            tr = item if isinstance(item, ToolResult) else (ToolResult(item) if isinstance(item, dict) else None)
+            if tr is None:
+                continue
+            label = tr.get("input") or tr.get("url") or "item"
+            blocks.append(f"=== {label} ===\n{tr.grep(pattern, context_lines=context_lines, max_hits=max_hits)}")
+        return "\n\n".join(blocks)
+
+    def __str__(self) -> str:
+        blocks = []
+        for item in self:
+            if isinstance(item, dict) and "input" in item:
+                rendered = str(item if isinstance(item, ToolResult) else ToolResult(item))
+                blocks.append(f"=== {item['input']} ===\n{rendered}")
+            else:
+                blocks.append(str(item))
+        return "\n\n".join(blocks)
+
+
 class SearchTools:
     def __init__(self, workspace: str | Path, *, api_key: str = "",
                  search_endpoint: str = "https://google.serper.dev/search",
@@ -212,10 +475,13 @@ class SearchTools:
                  max_retries: int = 2,
                  sanitize_search_query: bool = False, search_fetch_multiplier: int = 2,
                  blocked_domains: tuple[str, ...] = (),
+                 blocked_url_patterns: tuple[str, ...] = (),
                  auto_save: bool = True,
+                 cache_fetch: bool = False,
                  max_concurrency: int = 5, max_batch_size: int = 32,
                  max_search_image: int = 20, max_reverse_image: int = 20,
                  max_response_bytes: int = 2_000_000,
+                 oss_config: OSSConfig | None = None,
                  transport=None):
         if type(timeout_s) not in {int, float} or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s must be positive and finite")
@@ -225,6 +491,8 @@ class SearchTools:
             raise ValueError("sanitize_search_query must be a boolean")
         if type(auto_save) is not bool:
             raise ValueError("auto_save must be a boolean")
+        if type(cache_fetch) is not bool:
+            raise ValueError("cache_fetch must be a boolean")
         for name, value in (("max_concurrency", max_concurrency), ("max_batch_size", max_batch_size)):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -232,6 +500,8 @@ class SearchTools:
             raise ValueError("search_fetch_multiplier must be a positive integer")
         if not isinstance(blocked_domains, (tuple, list)) or any(not isinstance(d, str) for d in blocked_domains):
             raise ValueError("blocked_domains must be a sequence of domain strings")
+        if not isinstance(blocked_url_patterns, (tuple, list)) or any(not isinstance(p, str) for p in blocked_url_patterns):
+            raise ValueError("blocked_url_patterns must be a sequence of pattern strings")
         reader_timeout_s = timeout_s if reader_timeout_s is None else reader_timeout_s
         if type(reader_timeout_s) not in {int, float} or not math.isfinite(reader_timeout_s) or reader_timeout_s <= 0:
             raise ValueError("reader_timeout_s must be positive and finite")
@@ -262,31 +532,43 @@ class SearchTools:
         self.sanitize_search_query = sanitize_search_query
         self.search_fetch_multiplier = search_fetch_multiplier
         self.blocked_domains = tuple(d.strip().lower().strip(".") for d in blocked_domains if d.strip().strip("."))
+        self.blocked_url_patterns = tuple(p.strip().lower() for p in blocked_url_patterns if p.strip())
         self.max_response_bytes = max_response_bytes
         self.transport = transport or HTTPTransport()
+        self.oss_config = oss_config if oss_config is not None else OSSConfig()
+        self.oss_uploader = ImageUploader(
+            self.oss_config,
+            transport=self.transport,
+            cache_path=self.workspace / ".sac" / "oss_cache.json",
+        )
         self.auto_save = auto_save
+        self.cache_fetch = cache_fetch
+        self.fetch_cache_dir = self.workspace / ".sac" / "fetch_cache"
         self.archive = SourceArchive(self.workspace, self.store)
         self.max_concurrency = max_concurrency
         self.max_batch_size = max_batch_size
 
     @classmethod
-    def from_env(cls):
-        return cls(os.environ.get("SAC_WORKSPACE", os.getcwd()),
-                   api_key=os.environ.get("SERPER_API_KEY", ""),
-                   search_endpoint=os.environ.get("SERPER_SEARCH_URL", os.environ.get("SAC_SEARCH_ENDPOINT", "https://google.serper.dev/search")),
-                   images_endpoint=os.environ.get("SERPER_IMAGES_URL", "https://google.serper.dev/images"),
-                   lens_endpoint=os.environ.get("SERPER_LENS_URL", "https://google.serper.dev/lens"),
-                   reader_url=os.environ.get("ENHANCED_READER_URL", os.environ.get("JINA_READER_URL", "http://127.0.0.1:18004")),
-                   reader_api_key=os.environ.get("JINA_API_KEY", ""),
-                   firecrawl_url=os.environ.get("FIRECRAWL_SCRAPE_URL") or ("https://api.firecrawl.dev/v1/scrape" if os.environ.get("FIRECRAWL_API_KEY") else None),
-                   firecrawl_api_key=os.environ.get("FIRECRAWL_API_KEY", ""),
-                   serper_scrape_url=os.environ.get("SERPER_SCRAPE_URL") or None,
-                   serper_scrape_api_key=os.environ.get("SERPER_SCRAPE_API_KEY", ""),
-                   max_search=int(os.environ.get("SAC_MAX_SEARCH", "20")),
-                   max_fetch=int(os.environ.get("SAC_MAX_FETCH", "30")),
-                   max_search_image=int(os.environ.get("SAC_MAX_SEARCH_IMAGE", "20")),
-                   max_reverse_image=int(os.environ.get("SAC_MAX_REVERSE_IMAGE", "20")),
-                   **load_tool_network_config())
+    def from_env(cls, workspace: str | Path | None = None, *, env: dict[str, str] | None = None):
+        source_env = os.environ if env is None else {**os.environ, **env}
+        ws = workspace if workspace is not None else source_env.get("SAC_WORKSPACE", os.getcwd())
+        return cls(ws,
+                   api_key=source_env.get("SERPER_API_KEY", ""),
+                   search_endpoint=source_env.get("SERPER_SEARCH_URL", source_env.get("SAC_SEARCH_ENDPOINT", "https://google.serper.dev/search")),
+                   images_endpoint=source_env.get("SERPER_IMAGES_URL", "https://google.serper.dev/images"),
+                   lens_endpoint=source_env.get("SERPER_LENS_URL", "https://google.serper.dev/lens"),
+                   reader_url=source_env.get("ENHANCED_READER_URL", source_env.get("JINA_READER_URL", "http://127.0.0.1:18004")),
+                   reader_api_key=source_env.get("JINA_API_KEY", ""),
+                   firecrawl_url=source_env.get("FIRECRAWL_SCRAPE_URL") or ("https://api.firecrawl.dev/v1/scrape" if source_env.get("FIRECRAWL_API_KEY") else None),
+                   firecrawl_api_key=source_env.get("FIRECRAWL_API_KEY", ""),
+                   serper_scrape_url=source_env.get("SERPER_SCRAPE_URL") or None,
+                   serper_scrape_api_key=source_env.get("SERPER_SCRAPE_API_KEY", ""),
+                   max_search=int(source_env.get("SAC_MAX_SEARCH", "20")),
+                   max_fetch=int(source_env.get("SAC_MAX_FETCH", "30")),
+                   max_search_image=int(source_env.get("SAC_MAX_SEARCH_IMAGE", "20")),
+                   max_reverse_image=int(source_env.get("SAC_MAX_REVERSE_IMAGE", "20")),
+                   oss_config=OSSConfig.from_env(source_env),
+                   **load_tool_network_config(source_env))
 
     def _call(self, tool: str, inputs: dict, operation):
         # Every retry reserves and records a separate attempt. A timeout never
@@ -318,11 +600,11 @@ class SearchTools:
                 logged_result = {k: v for k, v in result.items() if k != "content"} if tool == "fetch" else result
                 self.store.finish(request_id, logged_result)
             if result["status"] == "ok" or result["error"]["code"] != "timeout":
-                return result
-        return result
+                return ToolResult(result)
+        return ToolResult(result)
 
     def _allowed_result_urls(self, *urls: str) -> bool:
-        """Filter malformed/unsupported links and configured domains locally."""
+        """Filter malformed/unsupported links and configured domains/patterns locally."""
         for url in urls:
             if not url:
                 continue
@@ -334,6 +616,21 @@ class SearchTools:
             except (ToolError, ValueError):
                 return False
             if any(host == domain or host.endswith("." + domain) for domain in self.blocked_domains):
+                return False
+            low_url = url.lower()
+            if any(pat in low_url for pat in self.blocked_url_patterns):
+                return False
+        return True
+
+    def _allowed_result_text(self, *texts: str) -> bool:
+        """Filter search items whose title/snippet explicitly match blocked benchmark patterns."""
+        if not self.blocked_url_patterns:
+            return True
+        for text in texts:
+            if not text or not isinstance(text, str):
+                continue
+            low = text.lower()
+            if any(pat in low for pat in self.blocked_url_patterns):
                 return False
         return True
 
@@ -359,6 +656,8 @@ class SearchTools:
             for item in data["organic"][:fetch_limit]:
                 if not isinstance(item, dict) or not item.get("link") or not self._allowed_result_urls(item["link"]):
                     continue
+                if not self._allowed_result_text(item.get("title", ""), item.get("snippet", "")):
+                    continue
                 key = _url_key(item["link"])
                 if key in seen:
                     continue
@@ -373,8 +672,37 @@ class SearchTools:
                     "requested_results": fetch_limit}
         return self._call("search", {"query": query, "effective_query": effective_query, "top_k": top_k}, operation)
 
+    def _resolve_local_image(self, value: str) -> Path | None:
+        """Resolve a local image path inside workspace; return None for URLs/URI schemes."""
+        stripped = value.strip()
+        if not stripped or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", stripped) or stripped.startswith("data:"):
+            return None
+        candidate = Path(stripped).expanduser()
+        resolved = (candidate if candidate.is_absolute() else self.workspace / candidate).resolve()
+        try:
+            resolved.relative_to(self.workspace)
+        except ValueError as exc:
+            raise ToolError("invalid_path", f"Local image path escapes workspace: {value!r}") from exc
+        if resolved.is_file():
+            return resolved
+        return None
+
+    def upload_image(self, path: str | Path) -> dict:
+        """Upload a local workspace image to configured Alibaba OSS (or OSS Relay) and return its public URL."""
+        raw = str(path) if isinstance(path, Path) else path
+        if not isinstance(raw, str) or not raw.strip():
+            return ToolResult({"status": "error", "error": {"code": "invalid_argument", "message": "path must be a nonempty string"}})
+        try:
+            resolved = self._resolve_local_image(raw)
+            if resolved is None:
+                raise ToolError("file_not_found", f"Local image file not found in workspace: {raw!r}")
+            url = self.oss_uploader.upload_file(resolved)
+            return ToolResult({"status": "ok", "url": url, "path": str(resolved), "error": None})
+        except ToolError as exc:
+            return ToolResult({"status": "error", "error": {"code": exc.code, "message": str(exc)}})
+
     def _image_search(self, tool: str, value: str, top_k: int) -> dict:
-        """Thin Serper images/Lens adapter; returns URLs without downloading images."""
+        """Thin Serper images/Lens adapter; supports public URLs and auto-uploaded local workspace images."""
         is_reverse = tool == "reverse_image"
         input_name = "image_url" if is_reverse else "query"
         effective_value = sanitize_query(value) if not is_reverse and self.sanitize_search_query and isinstance(value, str) else value
@@ -382,15 +710,25 @@ class SearchTools:
         def operation(request_id):
             if not isinstance(value, str) or not value.strip() or type(top_k) is not int or not 1 <= top_k <= 10:
                 raise ToolError("invalid_argument", f"{input_name} must be nonempty and top_k an integer from 1 to 10")
+            lens_url = value
+            uploaded_url = None
             if is_reverse:
-                validate_url(value)
+                local_file = self._resolve_local_image(value)
+                if local_file is not None:
+                    if not self.api_key:
+                        raise ToolError("missing_api_key", "Set SERPER_API_KEY before using image search")
+                    lens_url = self.oss_uploader.upload_file(local_file)
+                    uploaded_url = lens_url
+                validate_url(lens_url)
+                if not self._allowed_result_urls(lens_url):
+                    raise ToolError("blocked_url", "URL is blocked by configured anti-contamination policy")
             if not self.api_key:
                 raise ToolError("missing_api_key", "Set SERPER_API_KEY before using image search")
             fetch_limit = min(100, top_k * self.search_fetch_multiplier)
             response = self.transport.request(
                 "POST", self.lens_endpoint if is_reverse else self.images_endpoint,
                 headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
-                body=json.dumps({"url": value, "num": fetch_limit} if is_reverse else
+                body=json.dumps({"url": lens_url, "num": fetch_limit} if is_reverse else
                                 {"q": effective_value, "num": fetch_limit}).encode(),
                 timeout_s=self.timeout_s, max_bytes=self.max_response_bytes, redirects=False,
             )
@@ -408,6 +746,8 @@ class SearchTools:
                 page_url = item.get("link") or ""
                 if not (image_url or page_url) or not self._allowed_result_urls(image_url, thumbnail_url, page_url):
                     continue
+                if not self._allowed_result_text(item.get("title", ""), item.get("source", "")):
+                    continue
                 # Different images on one page remain distinct candidates.
                 key = _url_key(image_url or page_url)
                 if key in seen:
@@ -424,6 +764,8 @@ class SearchTools:
             payload = {"results": results, "raw_path": str(raw_path), "requested_results": fetch_limit}
             if not is_reverse:
                 payload["effective_query"] = effective_value
+            if uploaded_url is not None:
+                payload["uploaded_url"] = uploaded_url
             return payload
 
         inputs = {input_name: value, "top_k": top_k}
@@ -455,13 +797,13 @@ class SearchTools:
             return []
 
         def one(item):
-            return {"input": item, **function(item, **kwargs)}
+            return ToolResult({"input": item, **function(item, **kwargs)})
 
         # All network work uses the existing single-call path: per-attempt
         # timeout/retries, cross-process budget and automatic source snapshots.
         # map returns input order, even when requests finish out of order.
         with ThreadPoolExecutor(max_workers=min(workers, len(items))) as executor:
-            return list(executor.map(one, items))
+            return BatchResult(executor.map(one, items))
 
     def search_many(self, queries: list[str], top_k: int = 5, *, concurrency: int | None = None) -> list[dict]:
         return self._many(self.search, queries, top_k=top_k, concurrency=concurrency)
@@ -477,9 +819,65 @@ class SearchTools:
     def reverse_image_many(self, urls: list[str], top_k: int = 5, *, concurrency: int | None = None) -> list[dict]:
         return self._many(self.reverse_image, urls, top_k=top_k, concurrency=concurrency)
 
+    def _fetch_cache_path(self, url: str) -> Path:
+        return self.fetch_cache_dir / f"{sha256(_url_key(url).encode()).hexdigest()}.json"
+
+    def _load_cached_fetch(self, url: str) -> dict | None:
+        if not self.cache_fetch:
+            return None
+        try:
+            cache_path = self._fetch_cache_path(url)
+            if not cache_path.is_file():
+                return None
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if not isinstance(cached, dict) or cached.get("status") != "ok":
+                return None
+            final_url = cached.get("final_url") or url
+            if not self._allowed_result_urls(final_url):
+                return None
+            if cached.get("kind") == "image":
+                lp = cached.get("local_path")
+                if not lp or not Path(lp).is_file():
+                    return None
+            return cached
+        except (OSError, ValueError, ToolError):
+            return None
+
+    def _save_cached_fetch(self, url: str, result: dict) -> None:
+        if not self.cache_fetch or result.get("status") != "ok":
+            return
+        try:
+            self.fetch_cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_path = self._fetch_cache_path(url)
+            tmp_path = cache_path.with_suffix(f".{uuid4().hex}.tmp")
+            tmp_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, cache_path)
+        except (OSError, ValueError, TypeError, ToolError):
+            pass
+
     def fetch(self, url: str, *, save: bool = False, save_path: str | Path | None = None) -> dict:
         """Read webpage/PDF text or download an image; archive successful results."""
         from .reader import URLReader
+        if self.cache_fetch and type(save) is bool and (not save or (isinstance(save_path, (str, Path)) and str(save_path).strip())) and (save or save_path is None):
+            try:
+                validate_url(url)
+                if self._allowed_result_urls(url):
+                    cached = self._load_cached_fetch(url)
+                    if cached is not None:
+                        if save:
+                            if cached.get("kind") != "text":
+                                return ToolResult({"status": "error", "request_id": None, "attempt": 1,
+                                                   "error": {"code": "invalid_argument", "message": "save=True exports text only; images are already saved at local_path"}})
+                            target = Path(save_path)
+                            if not target.is_absolute():
+                                target = self.workspace / target
+                            target = target.resolve()
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_text(str(cached.get("content") or ""), encoding="utf-8")
+                            return ToolResult({**cached, "saved": True, "text_path": str(target), "cached": True})
+                        return ToolResult({**cached, "saved": False, "text_path": None, "cached": True})
+            except ToolError:
+                pass
         attempt = 0
         def operation(request_id):
             nonlocal attempt
@@ -492,9 +890,13 @@ class SearchTools:
             elif save_path is not None:
                 raise ToolError("invalid_argument", "save_path requires save=True")
             validate_url(url)
+            if not self._allowed_result_urls(url):
+                raise ToolError("blocked_url", "URL is blocked by configured anti-contamination policy")
             document = URLReader(self, request_id, allow_timeout_fallback=attempt > self.max_retries).read(url)
             text = document["content"]
             final_url = document["final_url"]
+            if not self._allowed_result_urls(final_url):
+                raise ToolError("blocked_url", "Redirected URL is blocked by configured anti-contamination policy")
             if save and document["kind"] != "text":
                 raise ToolError("invalid_argument", "save=True exports text only; images are already saved at local_path")
             text_path = None
@@ -510,7 +912,10 @@ class SearchTools:
                     "text_chars": len(text) if text is not None else 0,
                     "saved": save, "text_path": text_path}
         logged_path = str(save_path) if isinstance(save_path, Path) else save_path
-        return self._call("fetch", {"url": url, "save": save, "save_path": logged_path}, operation)
+        result = self._call("fetch", {"url": url, "save": save, "save_path": logged_path}, operation)
+        if result.get("status") == "ok":
+            self._save_cached_fetch(url, result)
+        return result
 
 
 @lru_cache(maxsize=1)
@@ -532,6 +937,10 @@ def search_image(query: str, top_k: int = 5) -> dict:
 
 def reverse_image(image_url: str, top_k: int = 5) -> dict:
     return _default_tools().reverse_image(image_url, top_k)
+
+
+def upload_image(path: str | Path) -> dict:
+    return _default_tools().upload_image(path)
 
 
 def search_many(queries: list[str], top_k: int = 5, *, concurrency: int | None = None) -> list[dict]:

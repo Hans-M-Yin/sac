@@ -109,6 +109,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         dataset_path=args.dataset,
         output_dir=args.output_dir,
         run_id=args.run_id or "",
+        agent_mode=args.agent_mode,
         concurrency=args.concurrency,
         resume=not args.no_resume,
         retry_errors=args.retry_errors,
@@ -231,6 +232,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--dataset", required=True, help="Dataset file (.jsonl/.json/.csv/.parquet) or directory of datasets")
     p_run.add_argument("--output-dir", required=True, help="Directory to store run artifacts")
     p_run.add_argument("--run-id", default="", help="Optional run identifier (used for Docker container labels)")
+    p_run.add_argument(
+        "--agent-mode",
+        choices=["sac", "react"],
+        default="sac",
+        help="Agent harness mode: 'sac' (Search-as-Code shell) or 'react' (declarative 6-tool ReAct baseline)",
+    )
     p_run.add_argument("--concurrency", type=int, default=4, help="Parallel rollouts")
     p_run.add_argument("--no-resume", action="store_true", help="Re-run samples even if result.json exists")
     p_run.add_argument("--retry-errors", action="store_true", help="Re-run retryable failed samples when resuming")
