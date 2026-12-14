@@ -1,0 +1,1 @@
+{"probe_id":"power-order-demo","question":"Of the power stations that have at some point held the world record for largest generating capacity, which one opened second most recently if stations in Russia are excluded?","edge_id":"edge_7677646dd63116dc","required_urls":["https://en.wikipedia.org/wiki/Itaipu_Dam","https://en.wikipedia.org/wiki/Three_Gorges_Dam"]}

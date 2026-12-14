@@ -8,8 +8,11 @@ Monorepo for the **Search as Code (SaC)** research project, unifying the executi
 sac/
 ├── sac-harness/       # Minimal Search as Code Python harness (shell tool, Serper search, Reader/HTTP fetch, view_image, SQLite accounting)
 ├── evaluation/        # Lightweight parallel sandboxed evaluation framework (Docker / Linux unshare / local backends, multi-benchmark loader, LLM judge)
+├── sac-sft/           # Guided expert demonstrations collected with the SaC harness
 └── sac-synthesis/     # Graph & set-mining data synthesis pipeline
 ```
+
+For expert trajectory collection and SFT export, see [sac-sft](sac-sft/README.md).
 
 ## Quick Start
 

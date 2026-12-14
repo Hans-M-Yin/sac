@@ -75,7 +75,7 @@ def test_set_node_and_heavy_edge_serialization() -> None:
     payload = json.loads(json.dumps(edge.to_dict(), ensure_ascii=False))
     assert payload["archetype"] == "cross_source_alignment"
     assert payload["candidate_checks"][0]["verdict"] == "not_satisfied"
-    assert payload["shortcut_audit"]["has_shortcut"] is False
+    assert payload["shortcut_audit"]["has_shortcut"] is None
 
 
 def test_probe_prompt_isolation_and_metrics() -> None:

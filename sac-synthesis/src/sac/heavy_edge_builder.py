@@ -178,6 +178,8 @@ def _normalize_raw_fact_table(raw_json: dict[str, Any]) -> dict[str, Any]:
             cell_map = {}
             for c in raw_cells:
                 col = str(c.get("column") or "").strip()
+                if col in cell_map:
+                    raise ValueError(f"Duplicate cell: {col}")
                 if col:
                     cell_map[col] = {
                         "status": c.get("status", "missing"),
@@ -255,6 +257,7 @@ def build_fact_harvest_prompt(
    - `source_name`: short explicit name of the data source (e.g., `"Wikipedia entity archive"`, `"Central Bank of Armenia registry"`, `"ICOLD World Register"` — never vague `"tabulated"`!).
 5. **Zero-Hallucination Cell Grounding (Deterministically Verified!)**:
    - Every `status: "known"` cell MUST carry a real `doc_id` (`src_NNN` or `doc_NNN`) and a `verbatim_quote` copied **character-for-character (≥12 chars)** from that exact file (and within ±450 chars of the entity name on shared multi-entity pages, except verified `in_current_registry == "false"` absence checks!).
+   - Keep numeric values literal (no unit conversion or rounding). Quote the value, not just the field label. Use the same date precision throughout a column. For non-registry booleans cite an explicit yes/no or true/false.
    - Run a quick Python self-check script over `corpus/` and `docs/` before outputting final JSON so 100% of `verbatim_quote`s match cleanly.
 
 Return ONLY valid JSON matching `--output-schema`.
@@ -282,7 +285,7 @@ def _format_value_for_nl(val: Any, col_type: str, unit: str = "") -> str:
     if col_type in ("quantity", "ordinal_id"):
         try:
             f = float(val)
-            s = f"{int(f):,}" if f.is_integer() else f"{f:,.2f}"
+            s = f"{int(f):,}" if f.is_integer() else str(f)
         except Exception:
             pass
     if col_type == "ordinal_id":
@@ -318,7 +321,7 @@ def _check_zero_entity_leakage(text: str, entity_names: list[str]) -> list[str]:
 
     leaked: list[str] = []
     for name, clean, toks in cleaned_names:
-        if len(clean) < 4:
+        if not clean:
             continue
         if re.search(rf"\b{re.escape(clean.lower())}\b", low):
             leaked.append(name)
@@ -459,7 +462,7 @@ def verbalize_heavy_edge_relation(
         c1 = _cname(rcols[1]) if len(rcols) > 1 else "second metric"
         rel_nl = (
             f"Among {scope_phrase}, when ranked descending from 1 on {c0} and independently on {c1}, "
-            f"the one with the smallest combined rank sum."
+            f"using average ranks for ties, the one with the smallest combined rank sum."
         )
     else:
         rel_nl = spec.machine_summary
@@ -780,13 +783,17 @@ class HeavyEdgeDiscoveryRunner:
             vchecks = [
                 VerificationCheck(
                     name="deterministic_table_grounding",
-                    passed=True,
-                    detail=f"All cells verified against archived docs ({validated_table.cells_grounded}/{validated_table.total_cells_checked}).",
+                    passed=all(validated_table.cells[spec.dst_entity_id][key].status == "known"
+                               for key in spec.columns_used),
+                    detail=f"Target cells verified. Table retained {validated_table.cells_grounded}/{validated_table.total_cells_checked} checked cells.",
                     score=round(validated_table.grounding_precision, 4),
                 ),
                 VerificationCheck(
                     name="tristate_uniqueness_and_falsifiability",
-                    passed=all(c.verdict != CandidateVerdict.INSUFFICIENT_EVIDENCE for c in spec.candidate_checks),
+                    passed=({c.candidate_id for c in spec.candidate_checks} == set(validated_table.entity_ids)
+                            and len(spec.candidate_checks) == len(validated_table.entity_ids)
+                            and all(c.verdict == (CandidateVerdict.SATISFIED if c.candidate_id == spec.dst_entity_id
+                                                  else CandidateVerdict.NOT_SATISFIED) for c in spec.candidate_checks)),
                     detail=f"1 satisfied, {len(spec.candidate_checks)-1} deterministically falsified, 0 insufficient.",
                 ),
                 VerificationCheck(
@@ -795,6 +802,8 @@ class HeavyEdgeDiscoveryRunner:
                     detail="Verified no set member name leaks into relation_nl.",
                 ),
             ]
+            if not all(check.passed for check in vchecks):
+                continue
             edge = Edge.create_heavy_relation(
                 category.node_id,
                 spec.dst_entity_id,
